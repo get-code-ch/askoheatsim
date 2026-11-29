@@ -275,7 +275,10 @@ class Simulator:
             return self.cmd_step & 0x7, "étage imposé (reg. 200)", "step"
         if self.enabled(IN_SETPOINT) and self.cmd_setpoint >= 250:
             sp = max(0, min(self.cmd_setpoint, MAX_STEP * STEP_W))
-            return sp // STEP_W, "consigne de puissance (reg. 201)", "setpoint"
+            # Consigne sous le premier étage (HA écrit 250 W pour « arrêt ») : la température
+            # minimale reste maintenue, comme en mode injection sans surplus
+            if sp // STEP_W or not self.enabled(IN_MIN_TEMP):
+                return sp // STEP_W, "consigne de puissance (reg. 201)", "setpoint"
         if self.enabled(IN_FEEDIN) and self.feedin_active:
             # Valeur d'injection : négatif = on injecte sur le réseau, positif = arrêt.
             # Case cochée : la mesure (vrai compteur) ne voit pas le corps de chauffe
@@ -295,6 +298,8 @@ class Simulator:
                 self.min_heating = False
             if self.min_heating:
                 return MAX_STEP, f"température minimale {self.min_temp} °C (reg. 595)", "mintemp"
+        if self.enabled(IN_SETPOINT) and self.cmd_setpoint >= 250:
+            return 0, "consigne de puissance (reg. 201) : sous le premier étage", "setpoint"
         if self.enabled(IN_FEEDIN) and self.feedin_active:
             return 0, "injection : pas de surplus", "feedin"
         return 0, "arrêt", None
