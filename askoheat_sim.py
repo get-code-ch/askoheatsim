@@ -247,6 +247,8 @@ class Simulator:
             return self.conf[597] & 0xFF
         if source in ("hp", "emergency"):
             return self.conf[599] & 0xFF
+        if source == "mintemp":
+            return self.min_temp
         if source == "analog":
             k = self.analog_threshold()
             return None if k is None else self.conf[561 + 4 * k] & 0xFF
@@ -629,7 +631,9 @@ class Simulator:
         if a == 631:
             return 0
         if a == 632:                                 # sondes présentes + limite atteinte
-            return sum(1 << i for i, v in enumerate(s) if v is not None) | ((self.thermostat_cut or self.limit_cut) << 6)
+            # octet haut bit 0 : limite fixée par le maintien de la température minimale
+            return (sum(1 << i for i, v in enumerate(s) if v is not None) | ((self.thermostat_cut or self.limit_cut) << 6)
+                    | ((self.source == "mintemp") << 8))
         if 634 <= a <= 638:                          # sondes 4..0, entier
             return u16(round(sv[4 - (a - 634)]))
         if a == 639:
