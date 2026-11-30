@@ -133,9 +133,15 @@ function render() {
     : S.cmd.ha_feedin + ' W' + (S.compensate ? '' : ' <span class="muted">ignorée</span>');
 
   // Ligne d'information sous le bandeau
+  // Ce que HA envoie dépend de la voie : seule l'injection (320) transmet une mesure réelle du compteur
+  const via = S.cmd.feedin_active && S.cmd.ha_feedin !== null
+    ? 'Home Assistant envoie la mesure réelle de son compteur (320), visible dans « HA a envoyé »'
+    : S.cmd.setpoint >= 250
+      ? 'Home Assistant envoie une consigne de puissance (319) calculée sur son propre compteur, sans transmettre la mesure'
+      : 'Home Assistant lit l\'état en Modbus';
   $('g-note').textContent = S.compensate
-    ? `Mode piloté : Home Assistant envoie la mesure de son compteur (320 / 202) et lit l'état en Modbus (${S.clients.length} client${S.clients.length > 1 ? 's' : ''}). PV, maison et réseau affichés ici sont simulés, pour information.`
-    : 'Mode autonome : port Modbus fermé, aucun échange avec Home Assistant. Réseau = maison + corps de chauffe − PV, calculé par le simulateur.';
+    ? `Mode piloté : ${via} (${S.clients.length} client${S.clients.length > 1 ? 's' : ''}). PV, maison et réseau affichés ici viennent du ménage simulé (Réglages → Ménage), pas de l'installation réelle : seule la chauffe est commune.`
+    : 'Mode autonome : port Modbus fermé, aucun échange avec Home Assistant. PV, maison et réseau viennent du ménage simulé (réseau = maison + corps de chauffe − PV).';
   $('g-loads').innerHTML = S.house_loads.length ? 'Appareils en marche : ' + S.house_loads.map(l => `<span class="pill">${esc(l)}</span>`).join('') : '';
   if (document.activeElement !== $('i-speed')) $('i-speed').value = String(S.speed);
   renderSettings();
@@ -163,6 +169,8 @@ function renderSettings() {
     ? `<b>Piloté par HA.</b> Home Assistant écrit dans le registre 320 (ou 202) la puissance mesurée par son compteur (gPlug, reçu en MQTT)
        et lit l'état du chauffe-eau en Modbus. Ce compteur ne voit pas le corps de chauffe simulé : le simulateur ajoute donc sa propre
        charge à la valeur reçue, sinon il croirait le surplus toujours disponible et monterait à 3,5 kW.
+       En mode consigne (319), HA calcule lui-même la puissance sur son compteur et n'envoie pas la mesure : le PV, la maison et le
+       réseau de cette page restent ceux du ménage simulé, différents de ceux de HA.
        <div class="note">Le simulateur ne fait que lire ce que HA lui envoie : les données réelles de consommation dans HA (compteur, tableau Énergie)
        ne sont jamais modifiées. À utiliser en temps réel (×1), HA écrivant toutes les 10 s réelles.</div>`
     : `<b>Autonome.</b> Le port Modbus est fermé : aucune donnée n'est échangée avec Home Assistant, dont les entités Askoheat passent
@@ -219,9 +227,9 @@ const PANES = () => [
     {key: 'low', color: css('--series-2'), name: 'Bride'}]},
   {h: .5, unit: ' W', power: true, series: [
     {key: 'w', color: css('--hot'), name: 'Corps de chauffe', stepped: true},
-    {key: 'pv', color: css('--series-3'), name: 'PV'},
-    {key: 'house', color: css('--series-4'), name: 'Maison'},
-    {key: 'grid', color: css('--series-5'), name: 'Réseau'}]},
+    {key: 'pv', color: css('--series-3'), name: 'PV simulé'},
+    {key: 'house', color: css('--series-4'), name: 'Maison simulée'},
+    {key: 'grid', color: css('--series-5'), name: 'Réseau simulé'}]},
 ];
 let chart = null, hoverX;
 function drawMain() {
