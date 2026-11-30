@@ -101,6 +101,11 @@ docker run -d --name askoheatsim --restart unless-stopped -p 8080:8080 -p 502:50
   Deux connexions au choix : **intégration Askoheat+** (HACS, toggm/askoheat ; le package passe par ses entités `number.*` et
   le générateur liste les `switch.*` / `number.*` à régler, avec un préfixe d'entités modifiable) ou **Modbus YAML** (hub dans le package). Le package utilise le
   bloc gestionnaire d'énergie 300-336 (316 état, 317 puissance, 318-320 commandes, 325-334 sondes en float32).
+  Format **package YAML** ou **Terraform** : un template `askoheat.yaml.tftpl`, `askoheat.tf` (rendu par `templatefile`
+  vers une ConfigMap Kubernetes, un `local_file` ou un simple `local`), `askoheat_variables.tf` (types et contrôles) et
+  `askoheat.auto.tfvars`, seul fichier à modifier ensuite (adresse, capteurs, réserve, simulateur ou appareil réel,
+  entrées 502/504, température minimale…). Le registre 502 est recalculé par Terraform. Changer la connexion, la voie ou
+  le type de compteur demande de régénérer le template. Les quatre fichiers se téléchargent en une archive zip.
   Basé sur la table Modbus Askoma v1.16 (13.05.2024).
 
 L'état est unique : un réglage changé par un visiteur l'est pour tous.

@@ -604,12 +604,11 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
   <div class="sticky" id="cfg-yamlcol">
     <section class="card">
       <div class="row" style="justify-content:space-between">
-        <h2 style="margin:0">askoheat.yaml</h2>
+        <span class="row" id="cfg-files" style="gap:4px"></span>
         <span class="row"><button data-yaml="copy" class="primary">Copier</button><button data-yaml="download">Télécharger</button><button class="ghost" id="cfg-hide" title="Masquer cette colonne">Masquer ✕</button></span>
       </div>
       <pre class="yaml" id="cfg-yaml"></pre>
-      <div class="note">À placer dans <code>config/packages/askoheat.yaml</code>, avec <code>homeassistant: packages: !include_dir_named packages</code> dans <code>configuration.yaml</code>.
-      Vérifiez dans Outils de développement → YAML, puis redémarrez HA (l'intégration Modbus ne se recharge pas à chaud).</div>
+      <div class="note" id="cfg-note"></div>
     </section>
   </div>
 </section>
