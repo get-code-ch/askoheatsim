@@ -8,6 +8,11 @@ kind: Kustomization
 resources:
   - k8s/deployment.yaml
   - k8s/pvc.yaml
+# Le code dépasse 256 Ko : l'annotation last-applied-configuration d'un apply côté client serait refusée.
+# Argo CD applique donc cette ConfigMap côté serveur (sans cette annotation).
+generatorOptions:
+  annotations:
+    argocd.argoproj.io/sync-options: ServerSideApply=true
 configMapGenerator:
   - name: askoheatsim-code
     files:
