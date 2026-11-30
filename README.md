@@ -10,6 +10,8 @@ avant l'installation. Une page web montre l'état du chauffe-eau.
 - `kustomization.yaml` + `k8s/deployment.yaml` : déploiement sur le cluster (pas d'image à construire)
 - `Dockerfile`, `compose.yaml`, `.dockerignore` : image autonome pour un usage hors du cluster (voir « Conteneur Docker »)
 - `.github/workflows/docker.yml` : build multi-architecture et publication sur `ghcr.io/get-code-ch/askoheatsim`
+- `terraform/` : template du package HA (`packages/askoheat.yaml.tftpl`), `askoheat.tf` et `askoheat_variables.tf`,
+  utilisés par le générateur de l'onglet Configuration et à reprendre tels quels dans un module Terraform
 - `home-assistant/askoheat.yaml` : package HA (capteurs + automation d'injection)
 
 ## Déploiement
@@ -101,11 +103,14 @@ docker run -d --name askoheatsim --restart unless-stopped -p 8080:8080 -p 502:50
   Deux connexions au choix : **intégration Askoheat+** (HACS, toggm/askoheat ; le package passe par ses entités `number.*` et
   le générateur liste les `switch.*` / `number.*` à régler, avec un préfixe d'entités modifiable) ou **Modbus YAML** (hub dans le package). Le package utilise le
   bloc gestionnaire d'énergie 300-336 (316 état, 317 puissance, 318-320 commandes, 325-334 sondes en float32).
-  Format **package YAML** ou **Terraform** : un template `askoheat.yaml.tftpl`, `askoheat.tf` (rendu par `templatefile`
-  vers une ConfigMap Kubernetes, un `local_file` ou un simple `local`), `askoheat_variables.tf` (types et contrôles) et
-  `askoheat.auto.tfvars`, seul fichier à modifier ensuite (adresse, capteurs, réserve, simulateur ou appareil réel,
-  entrées 502/504, température minimale…). Le registre 502 est recalculé par Terraform. Changer la connexion, la voie ou
-  le type de compteur demande de régénérer le template. Les quatre fichiers se téléchargent en une archive zip.
+  Une seule source : le template Terraform `terraform/packages/askoheat.yaml.tftpl`. La page le rend elle-même (même
+  langage de template que Terraform) : le package YAML affiché est identique, octet pour octet, à celui que produit
+  `terraform apply`. Format **package YAML**, ou **Terraform** : le template, `terraform/askoheat.tf` (rendu par
+  `templatefile` dans `local.askoheat_package`), `terraform/askoheat_variables.tf` (types et contrôles), ces trois fichiers
+  étant fixes, et `askoheat.auto.tfvars`, le seul à modifier : connexion, voie, simulateur ou appareil réel, adresse,
+  capteurs du compteur, réserve, entrées 502/504, température minimale… En option, `askoheat_output.tf` envoie le package
+  dans une ConfigMap Kubernetes ou un fichier local. « Importer un .tfvars » recharge le formulaire depuis un
+  `askoheat.auto.tfvars` existant. Les fichiers se téléchargent en une archive zip.
   Basé sur la table Modbus Askoma v1.16 (13.05.2024).
 
 L'état est unique : un réglage changé par un visiteur l'est pour tous.

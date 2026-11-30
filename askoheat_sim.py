@@ -1021,6 +1021,10 @@ STATIC = {
     "/trace.js": ("trace.js", "text/javascript; charset=utf-8"),
     "/config.js": ("config.js", "text/javascript; charset=utf-8"),
     "/history.js": ("history.js", "text/javascript; charset=utf-8"),
+    # Template et fichiers Terraform du package HA (générateur de l'onglet Configuration)
+    "/terraform/askoheat.tf": ("terraform/askoheat.tf", "text/plain; charset=utf-8"),
+    "/terraform/askoheat_variables.tf": ("terraform/askoheat_variables.tf", "text/plain; charset=utf-8"),
+    "/terraform/packages/askoheat.yaml.tftpl": ("terraform/packages/askoheat.yaml.tftpl", "text/plain; charset=utf-8"),
 }
 
 
@@ -1052,7 +1056,9 @@ async def http_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         status, ctype, out = "200 OK", "application/json", b""
         if method == "GET" and path in STATIC:
             name, ctype = STATIC[path]
-            out = (HERE / name).read_bytes()
+            # dans le cluster, la ConfigMap monte tous les fichiers à plat dans /app
+            f = HERE / name
+            out = (f if f.exists() else HERE / Path(name).name).read_bytes()
         elif method == "GET" and path == "/api/state":
             out = json.dumps(SIM.state()).encode()
         elif method == "GET" and path == "/api/history":

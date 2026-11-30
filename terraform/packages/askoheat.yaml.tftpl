@@ -1,0 +1,583 @@
+# Package Home Assistant de l'ASKOHEAT+ 2.0 (Domotec DWP EHF 3.5 PV F 2.0), table Modbus Askoma v1.16 (13.05.2024).
+# Rendu par Terraform (askoheat.tf) : ne pas modifier dans HA, régler askoheat.auto.tfvars.
+# Même template que le générateur du simulateur askoheatsim (onglet Configuration Home Assistant).
+#
+# Voie : ${mode == "feedin" ? "registre 320 « injection » (l'appareil régule seul sur la mesure du compteur)" : mode == "setpoint" ? "registre 319 « consigne de puissance » calculée par HA sur le surplus" : mode == "step" ? "registre 318 « étage » imposé depuis HA" : "entrée 0-10 V par un module commandé par HA"}
+# Connexion : %{ if link == "modbus" }Modbus TCP natif de HA (hub « askoheat »)%{ else }intégration Askoheat+ (HACS, toggm/askoheat), préfixe « ${entity_prefix} »%{ endif }
+# Cible : %{ if target_simulator }simulateur%{ if mode == "setpoint" } (sa charge est ajoutée à la mesure du compteur, qui ne la voit pas)%{ endif }%{ else }appareil réel%{ endif }
+%{ if link == "modbus" ~}
+#
+# L'écriture toutes les ${write_interval} s entretient le watchdog de l'appareil (504 bit 0 : commandes effacées après
+# 60 s sans écriture). Ne pas laisser un autre client Modbus écrire 318-320 ou 502-595 en même temps.
+%{ endif ~}
+%{ if link == "integration" ~}
+#
+# Réglages à faire dans l'intégration (Paramètres → Appareils et services → Askoheat+) :
+#   switch.${entity_prefix}_load_feedin_value_enabled : ${mode == "feedin" ? "on" : "off"} – Load feed-in mode (502 bit 2)
+#   switch.${entity_prefix}_load_setpoint_value_enabled : ${mode == "setpoint" ? "on (entité désactivée par défaut : l'activer)" : "off"} – Load set-point mode (502 bit 3)
+#   switch.${entity_prefix}_set_heater_step_value_enabled : ${mode == "step" ? "on" : "off"} – Set heater step mode (502 bit 4)
+#   switch.${entity_prefix}_analog_input_enabled : ${mode == "analog" ? "on" : "off"} – 0-10 V (502 bit 5), unité « Analog input control » à cocher dans les options
+#   switch.${entity_prefix}_auto_feedin : ${mode == "feedin" ? "on" : "off"} – Auto feed-in : l'intégration écrit elle-même le registre 320
+%{ if mode == "feedin" ~}
+#   number.${entity_prefix}_auto_feedin_buffer : ${reserve} – réserve d'injection (W)
+#   options de l'intégration (Reconfigurer) : capteur de puissance = ${grid_sensor}, inverser = non
+%{ endif ~}
+#   switch.${entity_prefix}_auto_off_modbus_timeout_enabled : ${watchdog ? "on (entité désactivée par défaut : l'activer)" : "off"} – arrêt après 60 s sans écriture (504 bit 0)
+#   switch.${entity_prefix}_restart_if_em_connection_lost : ${watchdog && auto_restart ? "on (entité désactivée par défaut : l'activer)" : "off"} – reprise automatique (504 bit 1)
+#   switch.${entity_prefix}_heatpump_request_enabled : ${heatpump_input ? "on" : "off"} – contact PAC (502 bit 6), unité « Heatpump control » à cocher dans les options
+#   switch.${entity_prefix}_emergency_mode_enabled : ${emergency_input ? "on" : "off"} – bouton secours (502 bit 7)
+#   switch.${entity_prefix}_hold_minimal_temperature_enabled : ${min_temp_enabled ? "on" : "off"} – température minimale (502 bit 9)
+#   number.${entity_prefix}_minimal_temperature : ${min_temp} – °C (595)
+#   number.${entity_prefix}_auto_heater_off_minutes : ${auto_off_minutes} – arrêt après N min de chauffe continue (503)
+%{ if mode == "feedin" && target_simulator ~}
+#
+# Simulateur en mode « Piloté par HA » : c'est lui qui ajoute sa charge à la mesure. N'ajoutez rien à la mesure.
+%{ endif ~}
+%{ endif ~}
+%{ if link == "modbus" ~}
+
+modbus:
+  - name: askoheat
+    type: tcp
+    host: ${jsonencode(host)}
+    port: ${port}
+    timeout: 5
+    sensors:
+      # Bloc gestionnaire d'énergie (EMA) 300-336, lu en fonction 4
+      - name: Askoheat température bride
+        unique_id: askoheat_mb_temp_bride
+        address: 325          # sonde 0 (PT1000 interne), float32
+        input_type: input
+        data_type: float32
+        precision: 1
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+        scan_interval: 10
+      - name: Askoheat température haut
+        unique_id: askoheat_mb_temp_haut
+        address: 327          # sonde 1, float32
+        input_type: input
+        data_type: float32
+        precision: 1
+        unit_of_measurement: "°C"
+        device_class: temperature
+        state_class: measurement
+        scan_interval: 10
+      - name: Askoheat puissance
+        unique_id: askoheat_mb_puissance
+        address: 317          # charge actuelle du corps de chauffe (W)
+        input_type: input
+        data_type: uint16
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        scan_interval: 5
+      - name: Askoheat état
+        unique_id: askoheat_mb_etat
+        address: 316          # bits : relais 1-3, PAC, secours, limite de température atteinte…
+        input_type: input
+        data_type: uint16
+        scan_interval: 5
+%{ if mode == "feedin" ~}
+      - name: Askoheat injection reçue
+        unique_id: askoheat_mb_injection
+        address: 320          # dernière mesure reçue (W, négative = injection)
+        input_type: input
+        data_type: int16
+        unit_of_measurement: W
+        scan_interval: 10
+%{ endif ~}
+%{ if mode == "setpoint" ~}
+      - name: Askoheat consigne
+        unique_id: askoheat_mb_consigne
+        address: 319          # consigne relue (W)
+        input_type: input
+        data_type: int16
+        unit_of_measurement: W
+        scan_interval: 10
+%{ endif ~}
+%{ if mode == "step" ~}
+      - name: Askoheat étage commandé
+        unique_id: askoheat_mb_etage_commande
+        address: 318          # étage écrit (bits 0-2 = résistances 1 à 3)
+        input_type: input
+        data_type: uint16
+        scan_interval: 10
+%{ endif ~}
+%{ if mode == "analog" ~}
+      - name: Askoheat tension 0-10 V
+        unique_id: askoheat_mb_tension
+        address: 323          # tension mesurée sur l'entrée analogique, float32
+        input_type: input
+        data_type: float32
+        precision: 2
+        unit_of_measurement: V
+        device_class: voltage
+        scan_interval: 10
+%{ endif ~}
+      - name: Askoheat entrée active
+        unique_id: askoheat_mb_entree_active
+        address: 626          # bit 7 consigne, 6 injection, 0 température minimale…
+        input_type: input
+        data_type: uint16
+        scan_interval: 10
+      # Configuration relue (fonction 3) pour vérifier ce qu'a écrit l'automation de démarrage
+      - name: Askoheat entrées autorisées
+        unique_id: askoheat_mb_entrees_autorisees
+        address: 502
+        input_type: holding
+        data_type: uint16
+        scan_interval: 300
+      - name: Askoheat température minimale
+        unique_id: askoheat_mb_temp_minimale
+        address: 595
+        input_type: holding
+        data_type: uint16
+        unit_of_measurement: "°C"
+        scan_interval: 300
+%{ endif ~}
+%{ if !(link == "integration" && mode == "feedin") ~}
+
+input_boolean:
+  askoheat_consigne_pv:
+    name: ${mode == "step" ? "Askoheat – pilotage manuel" : "Askoheat – chauffe sur surplus PV"}
+    icon: mdi:water-boiler
+%{ endif ~}
+%{ if mode == "setpoint" || mode == "analog" ~}
+
+input_number:
+  askoheat_consigne_reserve:
+    name: Askoheat – réserve d'injection
+    min: 0
+    max: 2000
+    step: 50
+    initial: ${reserve}
+    unit_of_measurement: W
+    mode: box
+    icon: mdi:transmission-tower-export
+  askoheat_consigne_minimum:
+    name: Askoheat – puissance minimale
+    min: 500
+    max: ${heater_max_power}
+    step: 500
+    initial: ${minimum}
+    unit_of_measurement: W
+    mode: box
+    icon: mdi:flash-outline
+%{ endif ~}
+%{ if mode == "step" ~}
+
+input_number:
+  askoheat_etage:
+    name: Askoheat – étage (× 500 W)
+    min: 0
+    max: 7
+    step: 1
+    mode: slider
+    icon: mdi:stairs
+%{ endif ~}
+%{ if link == "modbus" || mode != "step" ~}
+
+template:
+  - sensor:
+%{ if mode != "step" && (meter == "two" || meter_unit == "kW") ~}
+      # Mesure au compteur en W, signée : + soutirage, − injection
+      - name: Askoheat réseau
+        unique_id: askoheat_reseau
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        state: >
+%{ if meter == "two" ~}
+          {{ (((states('${grid_import_entity}') | float(0)) - (states('${grid_export_entity}') | float(0)))${meter_unit == "kW" ? " * 1000" : ""}) | round(0) | int }}
+        availability: "{{ has_value('${grid_import_entity}') and has_value('${grid_export_entity}') }}"
+%{ else ~}
+          {{ ((states('${grid_entity}') | float(0)) * 1000) | round(0) | int }}
+        availability: "{{ has_value('${grid_entity}') }}"
+%{ endif ~}
+%{ endif ~}
+%{ if mode == "setpoint" || mode == "analog" ~}
+      # Consigne que la régulation veut envoyer (W) ; 0 = arrêt
+      - name: Askoheat consigne calculée
+        unique_id: askoheat_consigne_calculee
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        state: >
+%{ if mode == "setpoint" ~}
+          {% set current = states('${load_sensor}') | float(0) %}
+%{ else ~}
+          {% set current = (state_attr('${light_entity}', 'brightness') | int(0)) / 255 * ${heater_max_power} if is_state('${light_entity}', 'on') else 0 %}
+%{ endif ~}
+          {% set grid = (states('${grid_sensor}') | float(0))%{ if target_simulator && mode == "setpoint" } + (states('${load_sensor}') | float(0))%{ endif } %}
+          {% set reserve = states('input_number.askoheat_consigne_reserve') | float(0) %}
+          {% set minimum = states('input_number.askoheat_consigne_minimum') | float(500) %}
+          {% set target = [[current - grid - reserve, 0] | max, ${heater_max_power}] | min %}
+          {{ (target | int) if target >= minimum else 0 }}
+        availability: >
+          {{ has_value('${grid_sensor}')%{ if mode == "setpoint" } and has_value('${load_sensor}')%{ endif } }}
+%{ endif ~}
+%{ if mode != "step" ~}
+      # Part de la chauffe couverte par le surplus PV (W)
+      - name: Askoheat puissance surplus PV
+        unique_id: askoheat_puissance_pv
+        unit_of_measurement: W
+        device_class: power
+        state_class: measurement
+        state: >
+          {% set load = states('${load_sensor}') | float(0) %}
+          {% set grid = (states('${grid_sensor}') | float(0))%{ if target_simulator && mode == "setpoint" } + load%{ endif } %}
+          {{ [[load - grid, 0] | max, load] | min | round(0) }}
+        availability: >
+          {{ has_value('${grid_sensor}') and has_value('${load_sensor}') }}
+%{ endif ~}
+%{ if link == "modbus" ~}
+      # Décodage pour l'affichage (table Askoma v1.16)
+      - name: Askoheat étage
+        unique_id: askoheat_etage
+        icon: mdi:stairs
+        state: "{{ ((states('sensor.askoheat_puissance') | float(0)) / 500) | round(0) | int }}"
+        availability: "{{ has_value('sensor.askoheat_puissance') }}"
+      - name: Askoheat entrée qui pilote
+        unique_id: askoheat_entree_pilote
+        icon: mdi:source-branch
+        # Registre 626, octet bas : bit 7 consigne, 6 injection, 5 secours, 4 PAC, 3 0-10 V, 2 étage, 0 température minimale
+        state: >
+          {% set v = states('sensor.askoheat_entree_active') | int(0) %}
+          {% set noms = [[7, 'consigne (319)'], [6, 'injection (320)'], [5, 'secours'], [4, 'PAC'],
+                         [3, '0-10 V'], [2, 'étage (318)'], [0, 'température minimale']] %}
+          {% set ns = namespace(out=[]) %}
+          {% for b, n in noms if (v // (2 ** b)) % 2 == 1 %}{% set ns.out = ns.out + [n] %}{% endfor %}
+          {{ ns.out | join(', ') if ns.out else 'aucune (arrêt)' }}
+        availability: "{{ has_value('sensor.askoheat_entree_active') }}"
+
+    binary_sensor:
+      # Registre 316 (= 624) : octet bas bits 0-2 relais, 5 courant, 6 PAC, 7 secours ;
+      # octet haut bit 0 légionelle, bit 4 arrêt automatique (503), bit 6 limite de température atteinte
+      - name: Askoheat résistance 1 (500 W)
+        unique_id: askoheat_etat_relais_1
+        icon: mdi:heating-coil
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 1) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat résistance 2 (1000 W)
+        unique_id: askoheat_etat_relais_2
+        icon: mdi:heating-coil
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 2) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat résistance 3 (2000 W)
+        unique_id: askoheat_etat_relais_3
+        icon: mdi:heating-coil
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 4) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat courant dans les résistances
+        unique_id: askoheat_etat_courant
+        icon: mdi:current-ac
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 32) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat demande PAC
+        unique_id: askoheat_etat_pac
+        icon: mdi:heat-pump
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 64) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat mode secours
+        unique_id: askoheat_etat_secours
+        icon: mdi:alert
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 128) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat protection légionelle
+        unique_id: askoheat_etat_legionelle
+        icon: mdi:bacteria
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 256) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat arrêt automatique (503)
+        unique_id: askoheat_etat_arret_auto
+        icon: mdi:timer-off
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 4096) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+      - name: Askoheat limite de température atteinte
+        unique_id: askoheat_etat_limite
+        icon: mdi:thermometer-alert
+        state: "{{ (states('sensor.askoheat_etat') | int(0) // 16384) % 2 == 1 }}"
+        availability: "{{ has_value('sensor.askoheat_etat') }}"
+%{ endif ~}
+%{ endif ~}
+
+sensor:
+  # Énergie (kWh) : tableaux de bord et tableau Énergie (Paramètres -> Énergie -> appareils individuels)
+  - platform: integration
+    name: Askoheat énergie
+    unique_id: askoheat_energie
+    source: ${load_sensor}
+    unit_prefix: k
+    method: left
+    round: 3
+%{ if mode != "step" ~}
+  - platform: integration
+    name: Askoheat énergie surplus PV
+    unique_id: askoheat_energie_pv
+    source: sensor.askoheat_puissance_surplus_pv
+    unit_prefix: k
+    method: left
+    round: 3
+%{ endif ~}
+
+utility_meter:
+  askoheat_energie_jour:
+    name: Askoheat énergie du jour
+    unique_id: askoheat_energie_jour
+    source: sensor.askoheat_energie
+    cycle: daily
+%{ if mode != "step" ~}
+  askoheat_energie_pv_jour:
+    name: Askoheat énergie surplus PV du jour
+    unique_id: askoheat_energie_pv_jour
+    source: sensor.askoheat_energie_surplus_pv
+    cycle: daily
+%{ endif ~}
+  askoheat_energie_semaine:
+    name: Askoheat énergie de la semaine
+    unique_id: askoheat_energie_semaine
+    source: sensor.askoheat_energie
+    cycle: weekly
+%{ if !(link == "integration" && mode == "feedin") ~}
+
+automation:
+%{ if link == "modbus" && mode == "feedin" ~}
+  - id: askoheat_injection
+    alias: ASKOHEAT – envoyer la mesure du compteur (320)
+    description: Recopie toutes les ${write_interval} s la mesure du compteur (négative = injection) ; l'appareil choisit l'étage.
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: time_pattern
+        seconds: "/${write_interval}"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        state: "on"
+      - condition: template
+        value_template: "{{ has_value('${grid_sensor}') }}"
+    actions:
+      - action: modbus.write_register
+        data:
+          hub: askoheat
+          address: 320
+          value: >-
+            {% set p = states('${grid_sensor}') | int(0) %}
+            {{ ([[-30000, p] | max, 30000] | min) % 65536 }}
+  - id: askoheat_injection_arret
+    alias: ASKOHEAT – arrêt de l'injection
+    description: Mesure à 0 quand le pilotage est désactivé ; l'appareil efface ensuite la commande après 60 s.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        to: "off"
+    actions:
+      - action: modbus.write_register
+        data:
+          hub: askoheat
+          address: 320
+          value: 0
+%{ endif ~}
+%{ if mode == "setpoint" ~}
+  - id: askoheat_consigne_regulation
+    alias: ASKOHEAT – consigne sur le surplus PV (319)
+    description: Écrit toutes les ${write_interval} s la consigne calculée (250 W = arrêt, sous le premier étage de 500 W).
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: time_pattern
+        seconds: "/${write_interval}"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        state: "on"
+      - condition: template
+        value_template: "{{ has_value('sensor.askoheat_consigne_calculee')%{ if link == "integration" } and has_value('number.${entity_prefix}_load_setpoint')%{ endif } }}"
+    actions:
+%{ if link == "modbus" ~}
+      - action: modbus.write_register
+        data:
+          hub: askoheat
+          address: 319
+          value: "{{ [states('sensor.askoheat_consigne_calculee') | int(0), 250] | max }}"
+%{ else ~}
+      - action: number.set_value
+        target:
+          entity_id: number.${entity_prefix}_load_setpoint
+        data:
+          value: "{{ [states('sensor.askoheat_consigne_calculee') | int(0), 250] | max }}"
+%{ endif ~}
+  - id: askoheat_consigne_arret
+    alias: ASKOHEAT – arrêt de la consigne
+    description: Consigne à 250 W (aucun étage) quand la régulation est désactivée ; l'appareil efface ensuite la commande après 60 s.
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        to: "off"
+    actions:
+%{ if link == "modbus" ~}
+      - action: modbus.write_register
+        data:
+          hub: askoheat
+          address: 319
+          value: 250
+%{ else ~}
+      - action: number.set_value
+        target:
+          entity_id: number.${entity_prefix}_load_setpoint
+        data:
+          value: 250
+%{ endif ~}
+%{ endif ~}
+%{ if mode == "step" ~}
+  - id: askoheat_etage
+    alias: ASKOHEAT – étage manuel (318)
+    description: Écrit toutes les ${write_interval} s l'étage choisi (0 à 7).
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: time_pattern
+        seconds: "/${write_interval}"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        state: "on"
+    actions:
+%{ if link == "modbus" ~}
+      - action: modbus.write_register
+        data:
+          hub: askoheat
+          address: 318
+          value: "{{ states('input_number.askoheat_etage') | int(0) }}"
+%{ else ~}
+      - action: number.set_value
+        target:
+          entity_id: number.${entity_prefix}_set_heater_step
+        data:
+          value: "{{ states('input_number.askoheat_etage') | int(0) }}"
+%{ endif ~}
+  - id: askoheat_etage_arret
+    alias: ASKOHEAT – arrêt du pilotage manuel
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        to: "off"
+    actions:
+%{ if link == "modbus" ~}
+      - action: modbus.write_register
+        data:
+          hub: askoheat
+          address: 318
+          value: 0
+%{ else ~}
+      - action: number.set_value
+        target:
+          entity_id: number.${entity_prefix}_set_heater_step
+        data:
+          value: 0
+%{ endif ~}
+%{ endif ~}
+%{ if mode == "analog" ~}
+  - id: askoheat_regulation_0_10v
+    alias: ASKOHEAT – consigne 0-10 V sur le surplus
+    description: Règle toutes les ${write_interval} s le module 0-10 V sur la consigne calculée.
+    mode: single
+    max_exceeded: silent
+    triggers:
+      - trigger: time_pattern
+        seconds: "/${write_interval}"
+    conditions:
+      - condition: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        state: "on"
+      - condition: template
+        value_template: "{{ has_value('sensor.askoheat_consigne_calculee') }}"
+    actions:
+      - choose:
+          - conditions: "{{ states('sensor.askoheat_consigne_calculee') | int(0) == 0 }}"
+            sequence:
+              - action: light.turn_off
+                target:
+                  entity_id: ${light_entity}
+        default:
+          - action: light.turn_on
+            target:
+              entity_id: ${light_entity}
+            data:
+              brightness_pct: "{{ [(states('sensor.askoheat_consigne_calculee') | int(0) / ${heater_max_power} * 100) | round(0) | int, 1] | max }}"
+  - id: askoheat_regulation_0_10v_arret
+    alias: ASKOHEAT – arrêt du pilotage 0-10 V
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        to: "off"
+    actions:
+      - action: light.turn_off
+        target:
+          entity_id: ${light_entity}
+%{ endif ~}
+%{ if mode != "step" ~}
+
+  # Sécurité : plus de mesure du compteur pendant 1 min -> arrêt (évite de chauffer sur le réseau)
+  - id: askoheat_consigne_compteur_perdu
+    alias: ASKOHEAT – arrêt si le compteur ne répond plus
+    mode: single
+    triggers:
+      - trigger: state
+        entity_id: ${grid_sensor}
+        to:
+          - unavailable
+          - unknown
+        for:
+          minutes: 1
+    conditions:
+      - condition: state
+        entity_id: input_boolean.askoheat_consigne_pv
+        state: "on"
+    actions:
+      - action: input_boolean.turn_off
+        target:
+          entity_id: input_boolean.askoheat_consigne_pv
+%{ endif ~}
+%{ if link == "modbus" && write_config ~}
+
+  # Configuration de l'appareil, réécrite à chaque démarrage de HA (ou en lançant l'automation à la main)
+  - id: askoheat_configuration
+    alias: ASKOHEAT – écrire la configuration
+    description: Registres 502, 503, 504 et 595 (table Askoma v1.16).
+    mode: single
+    triggers:
+      - trigger: homeassistant
+        event: start
+    actions:
+      - delay: 30   # laisse le temps à la connexion Modbus de s'établir
+      - action: modbus.write_register
+        data:   # entrées autorisées : bit de la voie + contact PAC (64) + secours (128) + température minimale (512)
+          hub: askoheat
+          address: 502
+          value: ${(mode == "feedin" ? 4 : mode == "setpoint" ? 8 : mode == "step" ? 16 : 32) + (heatpump_input ? 64 : 0) + (emergency_input ? 128 : 0) + (min_temp_enabled ? 512 : 0)}
+      - action: modbus.write_register
+        data:   # arrêt après N minutes de chauffe continue
+          hub: askoheat
+          address: 503
+          value: ${auto_off_minutes}
+      - action: modbus.write_register
+        data:   # bit 0 : arrêt si 60 s sans écriture Modbus (watchdog) ; bit 1 : reprise automatique
+          hub: askoheat
+          address: 504
+          value: ${(watchdog ? 1 : 0) + (watchdog && auto_restart ? 2 : 0)}
+%{ if min_temp_enabled ~}
+      - action: modbus.write_register
+        data:   # température minimale maintenue (°C, sonde de la bride)
+          hub: askoheat
+          address: 595
+          value: ${min_temp}
+%{ endif ~}
+%{ endif ~}
+%{ endif ~}

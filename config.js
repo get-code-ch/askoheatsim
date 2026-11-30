@@ -105,8 +105,8 @@
     meter: 'two', imp: 'sensor.gplug_puissance_soutiree', exp: 'sensor.gplug_puissance_injectee',
     signed: 'sensor.puissance_reseau', unit: 'W', interval: 10, watchdog: true, restart: true,
     writecfg: true, offmin: 1440, mintemp: false, mintempv: 45, hp: true, emerg: true,
-    reserve: 100, minimum: 500, light: 'light.chauffe_eau',
-    format: 'yaml', tfdest: 'configmap', tffile: 0,
+    reserve: 100, minimum: 500, light: 'light.chauffe_eau', port: 502, maxpower: 3500,
+    format: 'yaml', tfdest: 'none', tffile: 0,
   };
   let C = {...DEFAULTS, ...JSON.parse(localStorage.getItem('askoheat-cfg') || '{}')};
   let openedFor = null;
@@ -177,15 +177,18 @@
         <button class="primary" id="cfg-toggle">Afficher le YAML</button>
         <button data-yaml="copy">Copier</button>
         <button data-yaml="download">Télécharger</button>
+        <button id="cfg-import" title="Recharger le formulaire depuis un fichier askoheat.auto.tfvars">Importer un .tfvars…</button>
+        <input type="file" id="cfg-import-file" accept=".tfvars,.hcl,.txt" hidden>
       </div>
+      <div id="cfg-import-result"></div>
       <div class="grid2">
         <div><label>Format</label><select data-c="format">${opt('yaml', 'package YAML')}${opt('terraform', 'Terraform (template + variables)')}</select></div>
         <div data-show="terraform"><label>Ressource Terraform</label><select data-c="tfdest">
-          ${opt('configmap', 'ConfigMap Kubernetes')}${opt('local', 'fichier local (local_file)')}${opt('none', 'aucune (local à réutiliser)')}</select></div>
+          ${opt('none', 'aucune : local.askoheat_package')}${opt('configmap', 'ConfigMap Kubernetes')}${opt('local', 'fichier local (local_file)')}</select></div>
       </div>
-      <div class="note" data-show="terraform">Quatre fichiers : le template, sa mise en œuvre, la déclaration des variables et
-        <code>askoheat.auto.tfvars</code>. Ensuite, seul ce dernier se modifie. Changer la connexion, la voie ou le type de compteur
-        demande de régénérer le template.</div>
+      <div class="note" data-show="terraform">Le template, <code>askoheat.tf</code> et <code>askoheat_variables.tf</code> sont fixes
+        (les mêmes pour toutes les installations) ; tous les réglages ci-dessous, y compris la connexion et la voie, sont des variables
+        de <code>askoheat.auto.tfvars</code>. Ce fichier se réimporte ici avec « Importer un .tfvars ».</div>
       <label>Connexion à l'ASKOHEAT+</label><select data-c="link">
         ${opt('integration', 'intégration Askoheat+ (HACS, toggm/askoheat)')}${opt('modbus', 'Modbus YAML (hub « askoheat » dans le package)')}</select>
       <div data-show="integration">
@@ -200,7 +203,8 @@
       </div>
       <div data-show="modbus">
       <label>Adresse de l'ASKOHEAT+</label><input type="text" data-c="host">
-      <label>Adresse du simulateur (Modbus TCP, port 502)</label><input type="text" data-c="simhost">
+      <label>Adresse du simulateur (Modbus TCP)</label><input type="text" data-c="simhost">
+      <div class="grid2"><div><label>Port Modbus TCP</label><input type="number" data-c="port" min="1" max="65535"></div></div>
       </div>
       <div data-show="meter">
         <label>Mesure au compteur</label><select data-c="meter">${opt('two', 'deux capteurs : soutirage et injection')}${opt('one', 'un capteur signé (+ soutirage, − injection)')}</select>
@@ -216,8 +220,9 @@
       </div>
       <div class="grid2" data-show="reg">
         <div><label>Réserve d'injection (W)</label><input type="number" data-c="reserve" min="0" max="2000" step="50"></div>
-        <div><label>Puissance minimale (W)</label><input type="number" data-c="minimum" min="0" max="3500" step="50"></div>
+        <div><label>Puissance minimale (W)</label><input type="number" data-c="minimum" min="500" max="30000" step="500"></div>
       </div>
+      <div class="grid2"><div><label>Puissance du corps de chauffe (W)</label><input type="number" data-c="maxpower" min="500" max="30000" step="500"></div></div>
       <div data-show="analog"><label>Entité du module 0-10 V</label><input type="text" data-c="light"></div>
       <label class="check" data-show="modbus"><input type="checkbox" data-c="writecfg"> Écrire la configuration (502, 503, 504, 595) au démarrage de HA</label>
       <div data-show="cfgopts">
@@ -228,7 +233,7 @@
         <label class="check"><input type="checkbox" data-c="emerg"> 502 bit 7 · bouton secours autorisé</label>
         <label class="check"><input type="checkbox" data-c="mintemp"> Température minimale (502 bit 9, reg. 595)</label>
         <div class="grid2">
-          <div data-show="mintemp"><label>Température minimale (°C)</label><input type="number" data-c="mintempv" min="20" max="65"></div>
+          <div data-show="mintemp"><label>Température minimale (°C)</label><input type="number" data-c="mintempv" min="0" max="95"></div>
           <div><label>Arrêt après chauffe continue (min, 503)</label><input type="number" data-c="offmin" min="2" max="10080"></div>
         </div>
       </div>
@@ -238,12 +243,12 @@
   }
 
   // ---------------------------------------------------------------- génération
-  const q = s => JSON.stringify(String(s));                 // chaîne YAML sûre (JSON ⊂ YAML)
-  // Mode Terraform : yaml() produit un template où les valeurs réglables sont des marqueurs ⟦expr⟧ (→ ${expr})
-  // et les blocs conditionnels des lignes ⟪directive⟫ (→ %{ directive ~}) ; voir terraformFiles().
-  let TF = false;
-  const tok = e => `⟦${e}⟧`;
-  const tv = (e, v) => TF ? tok(e) : v;
+  // Une seule source : le template Terraform terraform/packages/askoheat.yaml.tftpl, servi par le simulateur.
+  // Le YAML est rendu ici par un interpréteur du langage de template de Terraform (sous-ensemble utilisé :
+  // ${expr}, %{ if }/%{ else }/%{ endif }, marqueurs ~) ; le format Terraform livre les mêmes fichiers et un
+  // askoheat.auto.tfvars. Terraform et le navigateur produisent donc exactement le même package.
+  const SRC = {tpl: null, main: null, vars: null};
+  const SRC_FILES = {tpl: 'terraform/packages/askoheat.yaml.tftpl', main: 'terraform/askoheat.tf', vars: 'terraform/askoheat_variables.tf'};
 
   function registers() {
     let r502 = 0;
@@ -258,577 +263,282 @@
     return {r502, r504};
   }
 
-  function gridExpr() {
-    const f = C.unit === 'kW' ? ' * 1000' : '';
-    const imp = tv('grid_import_entity', C.imp), exp = tv('grid_export_entity', C.exp), sig = tv('grid_entity', C.signed);
-    return C.meter === 'two'
-      ? `((states('${imp}') | float(0)) - (states('${exp}') | float(0)))${f}`
-      : `(states('${sig}') | float(0))${f}`;
+  // ---- Variables Terraform (askoheat_<nom>) <-> formulaire : [nom, clé de C, vers tfvars, depuis tfvars, groupe]
+  const str = k => [v => String(v), x => String(x)];
+  const num = k => [v => +v, x => +x];
+  const bool = k => [v => !!v, x => x === true];
+  const TFMAP = [
+    ['link', 'link', ...str(), 'Pilotage'],
+    ['mode', 'mode', ...str(), 'Pilotage'],
+    ['target_simulator', 'target', v => v === 'sim', x => x === true ? 'sim' : 'real', 'Pilotage'],
+    ['host', 'host', ...str(), 'Connexion'],
+    ['simulator_host', 'simhost', ...str(), 'Connexion'],
+    ['port', 'port', ...num(), 'Connexion'],
+    ['entity_prefix', 'prefix', v => String(v || 'askoheat').trim(), x => String(x), 'Connexion'],
+    ['meter', 'meter', ...str(), 'Mesure au compteur'],
+    ['meter_unit', 'unit', ...str(), 'Mesure au compteur'],
+    ['grid_import_entity', 'imp', ...str(), 'Mesure au compteur'],
+    ['grid_export_entity', 'exp', ...str(), 'Mesure au compteur'],
+    ['grid_entity', 'signed', ...str(), 'Mesure au compteur'],
+    ['write_interval', 'interval', ...num(), 'Régulation'],
+    ['reserve', 'reserve', ...num(), 'Régulation'],
+    ['minimum', 'minimum', ...num(), 'Régulation'],
+    ['heater_max_power', 'maxpower', ...num(), 'Régulation'],
+    ['light_entity', 'light', ...str(), 'Régulation'],
+    ['write_config', 'writecfg', ...bool(), 'Configuration de l\'appareil'],
+    ['watchdog', 'watchdog', ...bool(), 'Configuration de l\'appareil'],
+    ['auto_restart', 'restart', ...bool(), 'Configuration de l\'appareil'],
+    ['heatpump_input', 'hp', ...bool(), 'Configuration de l\'appareil'],
+    ['emergency_input', 'emerg', ...bool(), 'Configuration de l\'appareil'],
+    ['min_temp_enabled', 'mintemp', ...bool(), 'Configuration de l\'appareil'],
+    ['min_temp', 'mintempv', ...num(), 'Configuration de l\'appareil'],
+    ['auto_off_minutes', 'offmin', ...num(), 'Configuration de l\'appareil'],
+  ];
+  const tfVars = () => Object.fromEntries(TFMAP.map(([n, k, to]) => [n, to(C[k])]));
+
+  // Valeurs passées au template : mêmes calculs que terraform/askoheat.tf
+  function tplVars(v) {
+    return {...v,
+      host: v.target_simulator ? v.simulator_host : v.host,
+      grid_sensor: v.meter === 'one' && v.meter_unit === 'W' ? v.grid_entity : 'sensor.askoheat_reseau',
+      load_sensor: v.link === 'modbus' ? 'sensor.askoheat_puissance' : `sensor.${v.entity_prefix}_heater_load`,
+    };
   }
-  function gridAvail() {
-    const imp = tv('grid_import_entity', C.imp), exp = tv('grid_export_entity', C.exp), sig = tv('grid_entity', C.signed);
-    return C.meter === 'two' ? `has_value('${imp}') and has_value('${exp}')` : `has_value('${sig}')`;
+
+  // ---- Interpréteur du langage de template de Terraform (sous-ensemble)
+  function tfExpr(src, vars) {
+    const toks = [];
+    const re = /\s*(?:("(?:[^"\\]|\\.)*")|(\d+(?:\.\d+)?)|([A-Za-z_][A-Za-z0-9_]*)|(==|!=|&&|\|\||<=|>=|[!?:()+\-*/%<>,]))/y;
+    let m;
+    while (re.lastIndex < src.length && (m = re.exec(src))) {
+      if (m[1] !== undefined) toks.push({s: JSON.parse(m[1])});
+      else if (m[2] !== undefined) toks.push({n: +m[2]});
+      else if (m[3] !== undefined) toks.push({id: m[3]});
+      else toks.push({op: m[4]});
+    }
+    if (src.slice(re.lastIndex).trim()) throw new Error(`expression illisible : ${src}`);
+    let p = 0;
+    const peek = o => toks[p] && toks[p].op === o;
+    const eat = o => { if (!peek(o)) throw new Error(`« ${o} » attendu dans : ${src}`); p++; };
+    const BIN = [['||'], ['&&'], ['==', '!='], ['<', '>', '<=', '>='], ['+', '-'], ['*', '/', '%']];
+    const apply = (o, a, b) => ({'||': a || b, '&&': a && b, '==': a === b, '!=': a !== b, '<': a < b, '>': a > b, '<=': a <= b,
+                                 '>=': a >= b, '+': a + b, '-': a - b, '*': a * b, '/': a / b, '%': a % b})[o];
+    function cond() {
+      const c = bin(0);
+      if (!peek('?')) return c;
+      p++; const a = cond(); eat(':'); const b = cond();
+      return c ? a : b;
+    }
+    function bin(level) {
+      if (level === BIN.length) return unary();
+      let a = bin(level + 1);
+      while (toks[p] && BIN[level].includes(toks[p].op)) { const o = toks[p++].op; a = apply(o, a, bin(level + 1)); }
+      return a;
+    }
+    function unary() {
+      if (peek('!')) { p++; return !unary(); }
+      if (peek('-')) { p++; return -unary(); }
+      return primary();
+    }
+    function primary() {
+      const t = toks[p++];
+      if (!t) throw new Error(`expression incomplète : ${src}`);
+      if (t.s !== undefined) return t.s;
+      if (t.n !== undefined) return t.n;
+      if (t.op === '(') { const v = cond(); eat(')'); return v; }
+      if (t.id === 'true') return true;
+      if (t.id === 'false') return false;
+      if (t.id && peek('(')) {
+        p++; const args = [];
+        while (!peek(')')) { args.push(cond()); if (peek(',')) p++; }
+        p++;
+        if (t.id === 'jsonencode') return JSON.stringify(args[0]);
+        throw new Error(`fonction non prise en charge : ${t.id}`);
+      }
+      if (t.id) { if (!(t.id in vars)) throw new Error(`variable inconnue : ${t.id}`); return vars[t.id]; }
+      throw new Error(`symbole inattendu dans : ${src}`);
+    }
+    const v = cond();
+    if (p !== toks.length) throw new Error(`fin inattendue : ${src}`);
+    return v;
   }
-  const targetLabel = () => tv('target_label', C.target === 'sim' ? 'simulateur' : 'appareil réel');
-  const tfHeader = L => { if (TF) L.push('# Template Terraform : les valeurs viennent de askoheat.auto.tfvars (voir askoheat.tf).'); };
+
+  function tfRender(src, vars) {
+    // 1. découpage : texte, ${…} et %{…} avec leurs marqueurs ~
+    const toks = [];
+    let buf = '', i = 0;
+    while (i < src.length) {
+      if (src.startsWith('$${', i) || src.startsWith('%%{', i)) { buf += src[i] + '{'; i += 3; continue; }
+      if ((src[i] === '$' || src[i] === '%') && src[i + 1] === '{') {
+        let j = i + 2, ls = false;
+        if (src[j] === '~') { ls = true; j++; }
+        let k = j, quoted = false;
+        for (; k < src.length; k++) {
+          const c = src[k];
+          if (quoted) { if (c === '\\') k++; else if (c === '"') quoted = false; } else if (c === '"') quoted = true; else if (c === '}') break;
+        }
+        let body = src.slice(j, k), rs = false;
+        if (body.endsWith('~')) { rs = true; body = body.slice(0, -1); }
+        toks.push({text: buf}, {kind: src[i], body: body.trim(), ls, rs});
+        buf = ''; i = k + 1; continue;
+      }
+      buf += src[i++];
+    }
+    toks.push({text: buf});
+    // 2. marqueurs ~ : à droite, espaces et un retour à la ligne (comme Terraform) ; à gauche, les espaces
+    toks.forEach((t, n) => {
+      if (t.text !== undefined) return;
+      if (t.ls) toks[n - 1].text = toks[n - 1].text.replace(/[ \t]*\r?\n?[ \t]*$/, '');
+      if (t.rs) toks[n + 1].text = toks[n + 1].text.replace(/^[ \t]*\r?\n?/, '');
+    });
+    // 3. arbre if / else / endif, puis rendu
+    let p = 0;
+    function seq(stops) {
+      const items = [];
+      while (p < toks.length) {
+        const t = toks[p];
+        if (t.kind === '%') {
+          const kw = t.body.split(/[\s(!]/)[0];
+          if (stops.includes(kw)) return items;
+          if (kw !== 'if') throw new Error(`directive non prise en charge : ${t.body}`);
+          p++;
+          const node = {cond: t.body.slice(2), yes: seq(['else', 'endif']), no: []};
+          if (toks[p] && toks[p].body === 'else') { p++; node.no = seq(['endif']); }
+          if (!toks[p] || toks[p].body !== 'endif') throw new Error(`endif manquant pour : ${t.body}`);
+          p++; items.push(node); continue;
+        }
+        items.push(t); p++;
+      }
+      if (stops.length) throw new Error('template incomplet');
+      return items;
+    }
+    const out = items => items.map(t => t.cond !== undefined ? out(tfExpr(t.cond, vars) ? t.yes : t.no)
+      : t.text !== undefined ? t.text : String(tfExpr(t.body, vars))).join('');
+    return out(seq([]));
+  }
 
   function yaml() {
-    if (C.link === 'integration') return yamlIntegration();
-    const host = C.target === 'sim' ? C.simhost : C.host;
-    const {r502, r504} = registers();
-    const L = [];
-    L.push(`# ASKOHEAT+ 2.0 – package Home Assistant généré par le simulateur (${new Date().toLocaleDateString('fr-CH')})`);
-    L.push(`# Voie : ${OPTIONS.find(o => o.id === C.mode).title}`);
-    L.push(`# Cible : ${targetLabel()}`);
-    tfHeader(L);
-    L.push('');
-    L.push('modbus:');
-    L.push('  - name: askoheat');
-    L.push('    type: tcp');
-    L.push(`    host: ${TF ? tok('jsonencode(host)') : q(host)}`);
-    L.push(`    port: ${tv('port', 502)}`);
-    L.push('    timeout: 5');
-    L.push('    sensors:');
-    const sensor = (name, uid, addr, type, dt, extra) => {
-      L.push(`      - name: ${q(name)}`);
-      L.push(`        unique_id: ${uid}`);
-      L.push(`        address: ${addr}`);
-      L.push(`        input_type: ${type}`);
-      L.push(`        data_type: ${dt}`);
-      extra.forEach(e => L.push('        ' + e));
-    };
-    const temp = ['unit_of_measurement: "°C"', 'device_class: temperature', 'state_class: measurement', 'scan_interval: 10'];
-    // Bloc gestionnaire d'énergie (EMA) 300-336, lu en fonction 4 (input)
-    sensor('Askoheat température bride', 'askoheat_temp_bride', 325, 'input', 'float32', ['precision: 1', ...temp]);   // sonde 0
-    sensor('Askoheat température haut', 'askoheat_temp_haut', 327, 'input', 'float32', ['precision: 1', ...temp]);     // sonde 1
-    sensor('Askoheat puissance', 'askoheat_puissance', 317, 'input', 'uint16',
-      ['unit_of_measurement: W', 'device_class: power', 'state_class: measurement', 'scan_interval: 5']);
-    sensor('Askoheat état', 'askoheat_etat', 316, 'input', 'uint16', ['scan_interval: 5']);
-    if (C.mode === 'feedin') sensor('Askoheat injection reçue', 'askoheat_injection_recue', 320, 'input', 'int16', ['unit_of_measurement: W', 'scan_interval: 10']);
-    if (C.mode === 'setpoint') sensor('Askoheat consigne', 'askoheat_consigne', 319, 'input', 'int16', ['unit_of_measurement: W', 'scan_interval: 10']);
-    if (C.mode === 'step') sensor('Askoheat étage commandé', 'askoheat_etage_commande', 318, 'input', 'uint16', ['scan_interval: 10']);
-    if (C.mode === 'analog') sensor('Askoheat tension 0-10 V', 'askoheat_tension_analogique', 323, 'input', 'float32',
-      ['precision: 2', 'unit_of_measurement: V', 'device_class: voltage', 'scan_interval: 10']);
+    if (!SRC.tpl) return '# chargement du template…\n';
+    return tfRender(SRC.tpl, tplVars(tfVars()));
+  }
 
-    // Aides
-    L.push('');
-    L.push('input_boolean:');
-    L.push('  askoheat_pv:');
-    L.push(`    name: ${q(C.mode === 'step' ? 'Askoheat – pilotage manuel' : 'Askoheat – chauffe sur surplus PV')}`);
-    L.push('    icon: mdi:water-boiler');
-    if (C.mode === 'setpoint' || C.mode === 'analog') {
-      L.push('');
-      L.push('input_number:');
-      L.push('  askoheat_reserve:');
-      L.push(`    name: ${q('Askoheat – réserve d\'injection')}`);
-      L.push('    min: 0\n    max: 2000\n    step: 50');
-      L.push(`    initial: ${tv('reserve', C.reserve)}`);
-      L.push('    unit_of_measurement: W\n    mode: box');
-      L.push('  askoheat_minimum:');
-      L.push(`    name: ${q('Askoheat – puissance minimale')}`);
-      L.push('    min: 0\n    max: 3500\n    step: 50');
-      L.push(`    initial: ${tv('minimum', C.minimum)}`);
-      L.push('    unit_of_measurement: W\n    mode: box');
-    }
-    if (C.mode === 'step') {
-      L.push('');
-      L.push('input_number:');
-      L.push('  askoheat_etage:');
-      L.push(`    name: ${q('Askoheat – étage (× 500 W)')}`);
-      L.push('    min: 0\n    max: 7\n    step: 1\n    mode: slider');
-    }
+  // ---- askoheat.auto.tfvars : écriture et lecture
+  const hcl = x => typeof x === 'string' ? JSON.stringify(x).replace(/\$\{/g, '$$$${').replace(/%\{/g, '%%{') : String(x);
+  const pad = rows => { const w = Math.max(...rows.map(r => r[0].length)); return rows.map(([k, x]) => `${k.padEnd(w)} = ${x}`); };
 
-    // Capteurs dérivés
-    L.push('');
-    L.push('template:');
-    L.push('  - sensor:');
-    if (C.mode !== 'step') {
-      L.push(`      - name: ${q('Askoheat réseau')}`);
-      L.push('        unique_id: askoheat_reseau');
-      L.push('        unit_of_measurement: W');
-      L.push('        device_class: power');
-      L.push('        state_class: measurement');
-      L.push(`        state: ${q(`{{ (${gridExpr()}) | round(0) | int }}`)}`);
-      L.push(`        availability: ${q(`{{ ${gridAvail()} }}`)}`);
-    }
-    L.push(`      - name: ${q('Askoheat pilotée par')}`);
-    L.push('        unique_id: askoheat_pilotee_par');
-    L.push('        state: >-');
-    // déduit des flags du registre 316 (= 624)
-    L.push("          {% set v = states('sensor.askoheat_etat') | int(0) %}");
-    L.push("          {% if v // 128 % 2 %}secours{% elif v // 64 % 2 %}contact PAC");
-    L.push("          {% elif v // 512 % 2 %}entrée 0-10 V{% elif v // 1024 % 2 %}consigne (319)");
-    L.push("          {% elif v // 2048 % 2 %}injection (320){% elif v % 8 %}étage (318) ou température minimale");
-    L.push("          {% else %}aucune{% endif %}");
-    L.push('  - binary_sensor:');
-    L.push(`      - name: ${q('Askoheat limite de température')}`);
-    L.push('        unique_id: askoheat_limite_temperature');
-    L.push(`        state: ${q("{{ (states('sensor.askoheat_etat') | int(0)) // 16384 % 2 == 1 }}")}`);
-    L.push(`      - name: ${q('Askoheat chauffe')}`);
-    L.push('        unique_id: askoheat_chauffe');
-    L.push('        device_class: heat');
-    L.push(`        state: ${q("{{ (states('sensor.askoheat_etat') | int(0)) % 8 > 0 }}")}`);
-
-    // Automations
-    L.push('');
-    L.push('automation:');
-    const trig = () => {
-      L.push('    mode: single');
-      L.push('    max_exceeded: silent');
-      L.push('    triggers:');
-      L.push('      - trigger: time_pattern');
-      L.push(`        seconds: ${q('/' + tv('interval', C.interval))}`);
-    };
-    const write = (addr, tpl) => {
-      L.push('      - action: modbus.write_register');
-      L.push('        data:');
-      L.push('          hub: askoheat');
-      L.push(`          address: ${addr}`);
-      L.push('          value: >-');
-      tpl.forEach(t => L.push('            ' + t));
-    };
-    // Avec le simulateur et un vrai compteur, le compteur ne voit pas la charge simulée : on l'ajoute.
-    const simComp = C.target === 'sim' && C.mode !== 'feedin';
-    const grid = TF ? "(states('sensor.askoheat_reseau') | float(0))" + tok('grid_heater_term')
-      : simComp ? "(states('sensor.askoheat_reseau') | float(0)) + (states('sensor.askoheat_puissance') | float(0))"
-      : "states('sensor.askoheat_reseau') | float(0)";
-    const light = tv('light_entity', C.light);
-
-    if (C.mode === 'feedin') {
-      L.push('  - id: askoheat_injection');
-      L.push(`    alias: ${q('ASKOHEAT – envoyer la mesure du compteur (320)')}`);
-      trig();
-      L.push('    conditions:');
-      L.push('      - condition: state\n        entity_id: input_boolean.askoheat_pv\n        state: "on"');
-      L.push(`      - condition: template\n        value_template: ${q("{{ has_value('sensor.askoheat_reseau') }}")}`);
-      L.push('    actions:');
-      write(320, ["{% set p = states('sensor.askoheat_reseau') | int(0) %}",
-                  '{{ ([[-30000, p] | max, 30000] | min) % 65536 }}']);
-      L.push('  - id: askoheat_injection_off');
-      L.push(`    alias: ${q('ASKOHEAT – arrêt du pilotage PV')}`);
-      L.push('    triggers:\n      - trigger: state\n        entity_id: input_boolean.askoheat_pv\n        to: "off"');
-      L.push('    actions:');
-      write(320, ['0']);
-    }
-    if (C.mode === 'setpoint' || C.mode === 'analog') {
-      const cur = C.mode === 'setpoint' ? "states('sensor.askoheat_puissance') | float(0)"
-        : `(state_attr('${light}', 'brightness') | int(0)) / 255 * 3500 if is_state('${light}', 'on') else 0`;
-      L.push('  - id: askoheat_regulation');
-      L.push(`    alias: ${q(C.mode === 'setpoint' ? 'ASKOHEAT – consigne sur le surplus (319)' : 'ASKOHEAT – consigne 0-10 V sur le surplus')}`);
-      trig();
-      L.push('    conditions:');
-      L.push('      - condition: state\n        entity_id: input_boolean.askoheat_pv\n        state: "on"');
-      L.push(`      - condition: template\n        value_template: ${q("{{ has_value('sensor.askoheat_reseau') }}")}`);
-      L.push('    actions:');
-      L.push('      - variables:');
-      L.push(`          grid: ${q(`{{ ${grid} }}`)}`);
-      L.push(`          current: ${q(`{{ ${cur} }}`)}`);
-      L.push(`          reserve: ${q("{{ states('input_number.askoheat_reserve') | float(0) }}")}`);
-      L.push(`          minimum: ${q("{{ [states('input_number.askoheat_minimum') | float(0), 250] | max }}")}`);
-      L.push(`          target: ${q('{{ [[current - grid - reserve, 0] | max, 3500] | min }}')}`);
-      if (C.mode === 'setpoint') {
-        write(319, ['{{ (target | int) if target >= minimum else 0 }}']);
-      } else {
-        L.push('      - choose:');
-        L.push(`          - conditions: ${q('{{ target < minimum }}')}`);
-        L.push('            sequence:');
-        L.push('              - action: light.turn_off');
-        L.push(`                target:\n                  entity_id: ${light}`);
-        L.push('        default:');
-        L.push('          - action: light.turn_on');
-        L.push(`            target:\n              entity_id: ${light}`);
-        L.push('            data:');
-        L.push(`              brightness_pct: ${q('{{ [(target / 3500 * 100) | round(0) | int, 1] | max }}')}`);
-      }
-      L.push('  - id: askoheat_regulation_off');
-      L.push(`    alias: ${q('ASKOHEAT – arrêt du pilotage PV')}`);
-      L.push('    triggers:\n      - trigger: state\n        entity_id: input_boolean.askoheat_pv\n        to: "off"');
-      L.push('    actions:');
-      if (C.mode === 'setpoint') write(319, ['0']);
-      else L.push(`      - action: light.turn_off\n        target:\n          entity_id: ${light}`);
-      if (C.mode === 'analog') {
-        L.push('  - id: askoheat_compteur_perdu');
-        L.push(`    alias: ${q('ASKOHEAT – arrêt si le compteur ne répond plus')}`);
-        L.push('    triggers:\n      - trigger: state\n        entity_id: sensor.askoheat_reseau\n        to: [unavailable, unknown]\n        for:\n          minutes: 1');
-        L.push(`    actions:\n      - action: light.turn_off\n        target:\n          entity_id: ${light}`);
-      }
-    }
-    if (C.mode === 'step') {
-      L.push('  - id: askoheat_etage');
-      L.push(`    alias: ${q('ASKOHEAT – étage manuel (318)')}`);
-      trig();
-      L.push('    conditions:');
-      L.push('      - condition: state\n        entity_id: input_boolean.askoheat_pv\n        state: "on"');
-      L.push('    actions:');
-      write(318, ["{{ states('input_number.askoheat_etage') | int(0) }}"]);
-      L.push('  - id: askoheat_etage_off');
-      L.push(`    alias: ${q('ASKOHEAT – arrêt du pilotage manuel')}`);
-      L.push('    triggers:\n      - trigger: state\n        entity_id: input_boolean.askoheat_pv\n        to: "off"');
-      L.push('    actions:');
-      write(318, ['0']);
-    }
-    if (TF || C.writecfg) {
-      if (TF) L.push('⟪if write_config⟫');
-      L.push('  - id: askoheat_configuration');
-      L.push(`    alias: ${q('ASKOHEAT – écrire la configuration')}`);
-      L.push('    triggers:\n      - trigger: homeassistant\n        event: start');
-      L.push('    actions:');
-      L.push('      - delay: 30   # laisse le temps à la connexion Modbus de s\'établir');
-      const cfg = TF
-        ? [[502, tok('input_setting'), 'entrées autorisées (calculé dans askoheat.tf)'], [503, tok('auto_off_minutes'), 'arrêt après N min de chauffe continue'],
-           [504, tok('safety'), 'arrêt automatique (calculé dans askoheat.tf)'], ['⟪if min_temp_enabled⟫'], [595, tok('min_temp'), 'température minimale (°C)'], ['⟪endif⟫']]
-        : [[502, r502, `entrées autorisées 0b${r502.toString(2)}`], [503, C.offmin, 'arrêt après N min de chauffe continue'],
-           [504, r504, `arrêt automatique 0b${r504.toString(2)}`]];
-      if (!TF && C.mintemp) cfg.push([595, C.mintempv, 'température minimale (°C)']);
-      cfg.forEach(([a, v, c]) => {
-        if (v === undefined) { L.push(a); return; }
-        L.push('      - action: modbus.write_register');
-        L.push(`        data:   # ${c}`);
-        L.push('          hub: askoheat');
-        L.push(`          address: ${a}`);
-        L.push(`          value: ${v}`);
-      });
-      if (TF) L.push('⟪endif⟫');
-    }
+  function tfvarsText() {
+    const v = tfVars();
+    const L = ['# ASKOHEAT+ 2.0 : réglages du package Home Assistant (seul fichier à modifier, puis terraform apply).',
+               '# Se réimporte dans le générateur du simulateur askoheatsim (onglet Configuration Home Assistant).'];
+    let group = null, rows = [];
+    const flush = () => { if (rows.length) L.push(...pad(rows)); rows = []; };
+    TFMAP.forEach(([n, , , , g]) => {
+      if (g !== group) { flush(); L.push('', `# ${g}`); group = g; }
+      rows.push([`askoheat_${n}`, hcl(v[n])]);
+    });
+    flush();
+    const d = DEST[C.tfdest];
+    if (d && d.vars.length) { L.push('', '# Ressource (askoheat_output.tf)'); L.push(...pad(d.vars.map(([n, , val]) => [`askoheat_${n}`, hcl(val)]))); }
     return L.join('\n') + '\n';
   }
 
+  // Lit un fichier .tfvars (chaînes, nombres, booléens) et met à jour le formulaire
+  function importTfvars(text) {
+    const found = {}, unknown = [], errors = [];
+    text.split(/\r?\n/).forEach((line, n) => {
+      const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$/);
+      if (!m) { if (line.trim() && !/^\s*(#|\/\/)/.test(line)) errors.push(`ligne ${n + 1} ignorée`); return; }
+      let raw = m[2].trim(), val;
+      const s = raw.match(/^"((?:[^"\\]|\\.)*)"/);
+      if (s) val = JSON.parse(`"${s[1]}"`).replace(/\$\$\{/g, '${').replace(/%%\{/g, '%{');
+      else {
+        raw = raw.replace(/\s*(#|\/\/).*$/, '');
+        if (raw === 'true' || raw === 'false') val = raw === 'true';
+        else if (/^-?\d+(\.\d+)?$/.test(raw)) val = +raw;
+        else { errors.push(`${m[1]} : valeur non reconnue (${raw})`); return; }
+      }
+      found[m[1].replace(/^askoheat_/, '')] = val;
+    });
+    const seen = new Set(Object.keys(found));
+    let count = 0;
+    TFMAP.forEach(([n, k, , from]) => { if (n in found) { C[k] = from(found[n]); count++; delete found[n]; } });
+    Object.entries(DEST).forEach(([id, d]) => d.vars.forEach(([n]) => { if (n in found) { C.tfdest = id; delete found[n]; } }));
+    unknown.push(...Object.keys(found));
+    const missing = TFMAP.filter(([n]) => !seen.has(n)).map(([n]) => n);
+    return {count, unknown, errors, missing};
+  }
+
+  // ---- Fichiers du format Terraform
+  // Ressource facultative qui reçoit local.askoheat_package (vars : [nom, description, valeur par défaut])
+  const DEST = {
+    none: {vars: [], tf: null},
+    configmap: {
+      vars: [['configmap_name', 'ConfigMap qui contient le package (montée sur /config/packages)', 'homeassistant-askoheat'],
+             ['namespace', 'Namespace de Home Assistant', 'homeassistant']],
+      tf: ['# À monter dans le pod de HA sur /config/packages (homeassistant: packages: !include_dir_named packages).',
+           'resource "kubernetes_config_map_v1" "askoheat_package" {',
+           '  metadata {', '    name      = var.askoheat_configmap_name', '    namespace = var.askoheat_namespace', '  }',
+           '  data = {', '    "askoheat.yaml" = local.askoheat_package', '  }', '}'],
+    },
+    local: {
+      vars: [['package_path', 'Fichier du package à écrire (dossier packages de HA)', 'config/packages/askoheat.yaml']],
+      tf: ['# Fournisseur hashicorp/local : le fichier doit arriver dans le dossier packages de HA.',
+           'resource "local_file" "askoheat_package" {', '  filename = var.askoheat_package_path', '  content  = local.askoheat_package', '}'],
+    },
+  };
+  function outputTf() {
+    const d = DEST[C.tfdest];
+    const L = ['# ASKOHEAT+ 2.0 : ressource qui reçoit le package rendu par askoheat.tf', ''];
+    d.vars.forEach(([n, desc, val]) => L.push(`variable "askoheat_${n}" {`, `  description = ${hcl(desc)}`, '  type        = string',
+                                               `  default     = ${hcl(val)}`, '}', ''));
+    return L.concat(d.tf).join('\n') + '\n';
+  }
+
+  function outputFiles() {
+    if (C.format !== 'terraform') return [{name: 'askoheat.yaml', text: yaml()}];
+    const files = [
+      {name: 'askoheat.auto.tfvars', text: tfvarsText()},
+      {name: 'askoheat.tf', text: SRC.main || ''},
+      {name: 'askoheat_variables.tf', text: SRC.vars || ''},
+      {name: 'packages/askoheat.yaml.tftpl', text: SRC.tpl || ''},
+    ];
+    if (DEST[C.tfdest] && DEST[C.tfdest].tf) files.push({name: 'askoheat_output.tf', text: outputTf()});
+    return files;
+  }
 
   // ================================================ cible : intégration Askoheat+ (HACS)
   // Entités créées par l'intégration toggm/askoheat : <domaine>.<préfixe>_<clé>.
-  const E = (dom, key) => `${dom}.${tv('entity_prefix', (C.prefix || 'askoheat').trim())}_${key}`;
+  const E = (dom, key) => `${dom}.${(C.prefix || 'askoheat').trim()}_${key}`;
   // entités désactivées par défaut dans l'intégration (à activer avant usage)
   const OFF_BY_DEFAULT = new Set(['load_setpoint', 'load_setpoint_value_enabled', 'auto_off_modbus_timeout_enabled',
                                   'restart_if_em_connection_lost']);
 
-  // Réglages à faire dans l'intégration : [entité, valeur, remarque, désactivée par défaut]
+  // Réglages à faire dans l'intégration (affichage) : [entité, valeur, remarque, désactivée par défaut]
   function checklist() {
     const rows = [];
     // une entité désactivée par défaut n'est à activer que si on s'en sert (valeur « on »)
-    // tfv : expression Terraform de la valeur (réglable dans askoheat.auto.tfvars)
-    const sw = (key, on, note = '', tfv) => rows.push([E('switch', key), TF && tfv ? tok(`${tfv} ? "on" : "off"`) : on ? 'on' : 'off',
-                                                      note, (on || (TF && tfv)) && OFF_BY_DEFAULT.has(key)]);
-    const nb = (key, v, note = '', tfv) => rows.push([E('number', key), TF && tfv ? tok(tfv) : String(v), note, OFF_BY_DEFAULT.has(key)]);
+    const sw = (key, on, note = '') => rows.push([E('switch', key), on ? 'on' : 'off', note, on && OFF_BY_DEFAULT.has(key)]);
+    const nb = (key, v, note = '') => rows.push([E('number', key), String(v), note, OFF_BY_DEFAULT.has(key)]);
     sw('load_feedin_value_enabled', C.mode === 'feedin', 'Load feed-in mode (502 bit 2)');
     sw('load_setpoint_value_enabled', C.mode === 'setpoint', 'Load set-point mode (502 bit 3)');
     sw('set_heater_step_value_enabled', C.mode === 'step', 'Set heater step mode (502 bit 4)');
-    if (C.mode === 'analog') sw('analog_input_enabled', true, '0-10 V (502 bit 5) – unité « Analog input control » à cocher dans les options');
+    sw('analog_input_enabled', C.mode === 'analog', '0-10 V (502 bit 5) – unité « Analog input control » à cocher dans les options');
     sw('auto_feedin', C.mode === 'feedin', C.mode === 'feedin' ? 'Auto feed-in : l\'intégration écrit elle-même le 320' : 'Auto feed-in : n\'écrit plus le 320');
-    if (C.mode === 'feedin') nb('auto_feedin_buffer', C.reserve, 'réserve d\'injection (W)', 'reserve');
+    if (C.mode === 'feedin') nb('auto_feedin_buffer', C.reserve, 'réserve d\'injection (W)');
     if (C.mode === 'setpoint') rows.push([E('number', 'load_setpoint'), '(écrit par le package)', 'consigne 319', true]);
-    sw('auto_off_modbus_timeout_enabled', C.watchdog, 'arrêt après 60 s sans écriture (504 bit 0)', 'watchdog');
-    sw('restart_if_em_connection_lost', C.watchdog && C.restart, 'reprise automatique (504 bit 1)', 'watchdog && auto_restart');
-    if (TF || C.hp) sw('heatpump_request_enabled', true, 'contact PAC (502 bit 6) – unité « Heatpump control » à cocher dans les options', 'heatpump_input');
-    sw('emergency_mode_enabled', C.emerg, 'bouton secours (502 bit 7)', 'emergency_input');
-    sw('hold_minimal_temperature_enabled', C.mintemp, 'température minimale (502 bit 9)', 'min_temp_enabled');
-    if (TF || C.mintemp) nb('minimal_temperature', C.mintempv, '°C (595)', 'min_temp');
-    nb('auto_heater_off_minutes', C.offmin, 'arrêt après N min de chauffe continue (503)', 'auto_off_minutes');
+    sw('auto_off_modbus_timeout_enabled', C.watchdog, 'arrêt après 60 s sans écriture (504 bit 0)');
+    sw('restart_if_em_connection_lost', C.watchdog && C.restart, 'reprise automatique (504 bit 1)');
+    sw('heatpump_request_enabled', C.hp, 'contact PAC (502 bit 6) – unité « Heatpump control » à cocher dans les options');
+    sw('emergency_mode_enabled', C.emerg, 'bouton secours (502 bit 7)');
+    sw('hold_minimal_temperature_enabled', C.mintemp, 'température minimale (502 bit 9)');
+    nb('minimal_temperature', C.mintempv, '°C (595)');
+    nb('auto_heater_off_minutes', C.offmin, 'arrêt après N min de chauffe continue (503)');
     return rows;
   }
 
   // L'auto-feed-in attend un seul capteur signé en W ; sinon le package crée sensor.askoheat_reseau.
   function needGridTemplate() { return !(C.meter === 'one' && C.unit === 'W'); }
-  function gridEntity() { return needGridTemplate() ? 'sensor.askoheat_reseau' : tv('grid_entity', C.signed); }
-
-  function yamlIntegration() {
-    const L = [];
-    const light = tv('light_entity', C.light);
-    const voie = OPTIONS.find(o => o.id === C.mode).title;
-    L.push(`# ASKOHEAT+ 2.0 – package Home Assistant généré par le simulateur (${new Date().toLocaleDateString('fr-CH')})`);
-    L.push(`# Voie : ${voie}`);
-    L.push(`# Connexion : intégration Askoheat+ (HACS, toggm/askoheat), préfixe « ${C.prefix || 'askoheat'} »`);
-    L.push(`# Cible : ${targetLabel()}`);
-    tfHeader(L);
-    L.push('#');
-    L.push('# Réglages à faire dans l\'intégration (Paramètres → Appareils et services → Askoheat+) :');
-    checklist().forEach(([e, v, n, off]) => L.push(`#   ${e} : ${v}${off ? ' (entité désactivée par défaut : l\'activer)' : ''}${n ? ' – ' + n : ''}`));
-    if (C.mode === 'feedin') {
-      L.push(`#   options de l'intégration (Reconfigurer) : capteur de puissance = ${gridEntity()}, inverser = non`);
-      L.push('#');
-      L.push('# Voie 320 : l\'intégration envoie elle-même la mesure (Auto feed-in). Ce package ne contient que');
-      L.push(needGridTemplate() ? '# le capteur de mesure au compteur, en W et signé, attendu par l\'intégration.' : '# des commentaires : votre capteur convient tel quel.');
-      if (TF) L.push('⟪if target_simulator⟫');
-      if (TF || C.target === 'sim') L.push('# Simulateur en mode « Piloté par HA » : c\'est lui qui ajoute sa charge. N\'ajoutez rien à la mesure.');
-      if (TF) L.push('⟪endif⟫');
-    }
-    L.push('');
-
-    const sensors = [];
-    if (needGridTemplate() && C.mode !== 'step') {
-      sensors.push(
-        `      - name: ${q('Askoheat réseau')}`,
-        '        unique_id: askoheat_reseau',
-        '        unit_of_measurement: W',
-        '        device_class: power',
-        '        state_class: measurement',
-        `        state: ${q(`{{ (${gridExpr()}) | round(0) | int }}`)}`,
-        `        availability: ${q(`{{ ${gridAvail()} }}`)}`);
-    }
-    const load = E('sensor', 'heater_load');
-    // Avec le simulateur, le vrai compteur ne voit pas la charge simulée (le simulateur ne compense qu'en mode injection)
-    // (en 0-10 V, le Shelly ne pilote pas le simulateur : rien à ajouter)
-    const grid = TF ? `(states('${gridEntity()}') | float(0))${tok('grid_heater_term')}`
-      : C.target === 'sim' && C.mode === 'setpoint'
-      ? `(states('${gridEntity()}') | float(0)) + (states('${load}') | float(0))`
-      : `(states('${gridEntity()}') | float(0))`;
-    if (C.mode === 'setpoint' || C.mode === 'analog') {
-      const cur = C.mode === 'setpoint' ? `states('${load}') | float(0)`
-        : `(state_attr('${light}', 'brightness') | int(0)) / 255 * 3500 if is_state('${light}', 'on') else 0`;
-      sensors.push(
-        `      - name: ${q('Askoheat consigne calculée')}`,
-        '        unique_id: askoheat_consigne_calculee',
-        '        unit_of_measurement: W',
-        '        device_class: power',
-        '        state_class: measurement',
-        '        state: >',
-        `          {% set current = ${cur} %}`,
-        `          {% set grid = ${grid} %}`,
-        "          {% set reserve = states('input_number.askoheat_reserve') | float(0) %}",
-        "          {% set minimum = states('input_number.askoheat_minimum') | float(500) %}",
-        '          {% set target = [[current - grid - reserve, 0] | max, 3500] | min %}',
-        '          {{ (target | int) if target >= minimum else 0 }}',
-        `        availability: ${q(`{{ has_value('${gridEntity()}') and has_value('${load}') }}`)}`);
-    }
-
-    if (C.mode !== 'feedin') {
-      L.push('input_boolean:');
-      L.push('  askoheat_pv:');
-      L.push(`    name: ${q(C.mode === 'step' ? 'Askoheat – pilotage manuel' : 'Askoheat – chauffe sur surplus PV')}`);
-      L.push('    icon: mdi:water-boiler');
-      L.push('');
-      L.push('input_number:');
-      if (C.mode === 'step') {
-        L.push('  askoheat_etage:');
-        L.push(`    name: ${q('Askoheat – étage (× 500 W)')}`);
-        L.push('    min: 0\n    max: 7\n    step: 1\n    mode: slider');
-      } else {
-        L.push('  askoheat_reserve:');
-        L.push(`    name: ${q('Askoheat – réserve d\'injection')}`);
-        L.push('    min: 0\n    max: 2000\n    step: 50\n    unit_of_measurement: W\n    mode: box');
-        L.push('  askoheat_minimum:');
-        L.push(`    name: ${q('Askoheat – puissance minimale')}`);
-        L.push('    min: 500\n    max: 3500\n    step: 500\n    unit_of_measurement: W\n    mode: box');
-      }
-      L.push('');
-    }
-    if (sensors.length) {
-      L.push('template:');
-      L.push('  - sensor:');
-      sensors.forEach(l => L.push(l));
-      L.push('');
-    }
-    if (C.mode === 'feedin') return L.join('\n') + '\n';
-
-    L.push('automation:');
-    const head = (id, alias) => { L.push(`  - id: ${id}`); L.push(`    alias: ${q(alias)}`); };
-    const every = () => {
-      L.push('    mode: single');
-      L.push('    max_exceeded: silent');
-      L.push('    triggers:');
-      L.push('      - trigger: time_pattern');
-      L.push(`        seconds: ${q('/' + tv('interval', C.interval))}`);
-      L.push('    conditions:');
-      L.push('      - condition: state\n        entity_id: input_boolean.askoheat_pv\n        state: "on"');
-    };
-    const offTrigger = () => L.push('    triggers:\n      - trigger: state\n        entity_id: input_boolean.askoheat_pv\n        to: "off"');
-    const setNum = (ent, v) => {
-      L.push('      - action: number.set_value');
-      L.push('        target:');
-      L.push(`          entity_id: ${ent}`);
-      L.push('        data:');
-      L.push(`          value: ${v}`);
-    };
-    if (C.mode === 'setpoint') {
-      const sp = E('number', 'load_setpoint');
-      head('askoheat_consigne', 'ASKOHEAT – consigne sur le surplus PV (319)');
-      every();
-      L.push(`      - condition: template\n        value_template: ${q(`{{ has_value('sensor.askoheat_consigne_calculee') and has_value('${sp}') }}`)}`);
-      L.push('    actions:');
-      L.push('      # l\'intégration accepte 250-30000 W : 250 W (sous le premier étage de 500 W) = arrêt');
-      setNum(sp, q("{{ [states('sensor.askoheat_consigne_calculee') | int(0), 250] | max }}"));
-      head('askoheat_consigne_arret', 'ASKOHEAT – arrêt de la consigne');
-      offTrigger();
-      L.push('    actions:');
-      setNum(sp, '250');
-    }
-    if (C.mode === 'step') {
-      const st = E('number', 'set_heater_step');
-      head('askoheat_etage', 'ASKOHEAT – étage manuel (318)');
-      every();
-      L.push('    actions:');
-      setNum(st, q("{{ states('input_number.askoheat_etage') | int(0) }}"));
-      head('askoheat_etage_arret', 'ASKOHEAT – arrêt du pilotage manuel');
-      offTrigger();
-      L.push('    actions:');
-      setNum(st, '0');
-    }
-    if (C.mode === 'analog') {
-      head('askoheat_regulation_0_10v', 'ASKOHEAT – consigne 0-10 V sur le surplus');
-      every();
-      L.push(`      - condition: template\n        value_template: ${q("{{ has_value('sensor.askoheat_consigne_calculee') }}")}`);
-      L.push('    actions:');
-      L.push('      - choose:');
-      L.push(`          - conditions: ${q("{{ states('sensor.askoheat_consigne_calculee') | int(0) == 0 }}")}`);
-      L.push('            sequence:');
-      L.push('              - action: light.turn_off');
-      L.push(`                target:\n                  entity_id: ${light}`);
-      L.push('        default:');
-      L.push('          - action: light.turn_on');
-      L.push(`            target:\n              entity_id: ${light}`);
-      L.push('            data:');
-      L.push(`              brightness_pct: ${q("{{ [(states('sensor.askoheat_consigne_calculee') | int(0) / 3500 * 100) | round(0) | int, 1] | max }}")}`);
-      head('askoheat_regulation_0_10v_arret', 'ASKOHEAT – arrêt du pilotage 0-10 V');
-      offTrigger();
-      L.push(`    actions:\n      - action: light.turn_off\n        target:\n          entity_id: ${light}`);
-    }
-    if (C.mode !== 'step') {
-      head('askoheat_compteur_perdu', 'ASKOHEAT – arrêt si le compteur ne répond plus');
-      L.push(`    triggers:\n      - trigger: state\n        entity_id: ${gridEntity()}\n        to: [unavailable, unknown]\n        for:\n          minutes: 1`);
-      L.push('    conditions:\n      - condition: state\n        entity_id: input_boolean.askoheat_pv\n        state: "on"');
-      L.push('    actions:\n      - action: input_boolean.turn_off\n        target:\n          entity_id: input_boolean.askoheat_pv');
-    }
-    return L.join('\n') + '\n';
-  }
-
-  // ================================================ format Terraform
-  // Variables Terraform (sans le préfixe askoheat_) : type, description, contrôle, valeur actuelle du formulaire.
-  const ENT = (dom, what) => ({cond: `can(regex("^${dom}\\\\.[a-z0-9_]+$", %))`, msg: `${what} : une entité ${dom}.xxx.`});
-  const NUM = (a, b, unit = '') => ({cond: `% >= ${a} && % <= ${b}`, msg: `Entre ${a} et ${b}${unit}.`});
-  const TFVARS = [
-    ['target_simulator', 'bool', 'true = piloter le simulateur, false = l\'appareil réel', () => C.target === 'sim'],
-    ['host', 'string', 'Adresse (IP ou nom) de l\'ASKOHEAT+ réel', () => C.host],
-    ['simulator_host', 'string', 'Adresse du simulateur (Modbus TCP)', () => C.simhost],
-    ['port', 'number', 'Port Modbus TCP', () => 502, NUM(1, 65535)],
-    ['entity_prefix', 'string', 'Préfixe des entités de l\'intégration Askoheat+', () => (C.prefix || 'askoheat').trim(),
-      {cond: 'can(regex("^[a-z0-9_]+$", %))', msg: 'Minuscules, chiffres et _ uniquement.'}],
-    ['grid_import_entity', 'string', 'Capteur de puissance soutirée au réseau', () => C.imp, ENT('sensor', 'Soutirage')],
-    ['grid_export_entity', 'string', 'Capteur de puissance injectée au réseau', () => C.exp, ENT('sensor', 'Injection')],
-    ['grid_entity', 'string', 'Capteur de puissance réseau signé (+ soutirage, − injection)', () => C.signed, ENT('sensor', 'Mesure')],
-    ['write_interval', 'number', 'Écriture de la commande toutes les N secondes (rester sous les 60 s du watchdog)', () => C.interval, NUM(1, 300, ' s')],
-    ['reserve', 'number', 'Réserve d\'injection (W)', () => C.reserve, NUM(0, 2000, ' W')],
-    ['minimum', 'number', 'Puissance minimale pour chauffer (W)', () => C.minimum, NUM(0, 3500, ' W')],
-    ['light_entity', 'string', 'Entité du module 0-10 V', () => C.light, ENT('light', 'Module 0-10 V')],
-    ['write_config', 'bool', 'Écrire la configuration (502, 503, 504, 595) au démarrage de HA', () => !!C.writecfg],
-    ['watchdog', 'bool', '504 bit 0 : arrêt après 60 s sans écriture Modbus', () => !!C.watchdog],
-    ['auto_restart', 'bool', '504 bit 1 : reprise automatique après une coupure', () => !!C.restart],
-    ['heatpump_input', 'bool', '502 bit 6 : contact PAC autorisé', () => !!C.hp],
-    ['emergency_input', 'bool', '502 bit 7 : bouton secours autorisé', () => !!C.emerg],
-    ['min_temp_enabled', 'bool', '502 bit 9 : maintenir une température minimale (aussi sur le réseau)', () => !!C.mintemp],
-    ['min_temp', 'number', 'Température minimale (°C, registre 595)', () => C.mintempv, NUM(20, 65, ' °C')],
-    ['auto_off_minutes', 'number', 'Arrêt après N minutes de chauffe continue (registre 503)', () => C.offmin, NUM(2, 10080, ' min')],
-    ['package_path', 'string', 'Fichier du package à écrire (dossier packages de HA)', () => 'config/packages/askoheat.yaml'],
-    ['configmap_name', 'string', 'ConfigMap qui contient le package (montée sur /config/packages)', () => 'homeassistant-askoheat'],
-    ['namespace', 'string', 'Namespace de Home Assistant', () => 'homeassistant'],
-  ];
-  const MODE_BIT = {feedin: 4, setpoint: 8, step: 16, analog: 32};
-
-  // Variables du template (⟦…⟧) -> expression HCL et variables Terraform nécessaires
-  function tplVar(n) {
-    const v = x => `var.askoheat_${x}`;
-    switch (n) {
-      case 'host': return [`${v('target_simulator')} ? ${v('simulator_host')} : ${v('host')}`, ['target_simulator', 'host', 'simulator_host']];
-      case 'target_label': return [`${v('target_simulator')} ? "simulateur" : "appareil réel"`, ['target_simulator']];
-      case 'interval': return [v('write_interval'), ['write_interval']];
-      case 'grid_heater_term': {
-        // le vrai compteur ne voit pas la charge simulée : on l'ajoute à la mesure (sauf en injection, où le simulateur compense)
-        const comp = C.link === 'modbus' ? C.mode !== 'feedin' : C.mode === 'setpoint';
-        if (!comp) return ['""', []];
-        const load = C.link === 'modbus' ? "sensor.askoheat_puissance" : `sensor.\${${v('entity_prefix')}}_heater_load`;
-        return [`${v('target_simulator')} ? " + (states('${load}') | float(0))" : ""`,
-                C.link === 'modbus' ? ['target_simulator'] : ['target_simulator', 'entity_prefix']];
-      }
-      case 'input_setting': return [`${MODE_BIT[C.mode]} + (${v('heatpump_input')} ? 64 : 0) + (${v('emergency_input')} ? 128 : 0) + (${v('min_temp_enabled')} ? 512 : 0)`,
-                                    ['heatpump_input', 'emergency_input', 'min_temp_enabled']];
-      case 'safety': return [`(${v('watchdog')} ? 1 : 0) + (${v('watchdog')} && ${v('auto_restart')} ? 2 : 0)`, ['watchdog', 'auto_restart']];
-      default: return [v(n), [n]];
-    }
-  }
-  const TPL_NAMES = [...new Set(['host', 'port', 'target_label', 'target_simulator', 'interval', 'grid_heater_term', 'input_setting', 'safety',
-    ...TFVARS.map(t => t[0])])];
-  const hcl = x => typeof x === 'string' ? JSON.stringify(x).replace(/\$\{/g, '$$${').replace(/%\{/g, '%%{') : String(x);
-  const pad = (rows) => { const w = Math.max(...rows.map(r => r[0].length)); return rows.map(([k, x]) => `${k.padEnd(w)} = ${x}`); };
-
-  function terraformFiles() {
-    TF = true;
-    let raw;
-    try { raw = yaml(); } finally { TF = false; }
-    // variables du template réellement utilisées (dans l'ordre de TPL_NAMES)
-    const words = new Set();
-    raw.replace(/⟦(.*?)⟧|⟪(.*?)⟫/g, (m, a, b) => { (a || b).match(/[a-z_]+/g).forEach(w => words.add(w)); return m; });
-    const tpl = TPL_NAMES.filter(n => words.has(n));
-    const needed = new Set();
-    const map = tpl.map(n => { const [expr, deps] = tplVar(n); deps.forEach(d => needed.add(d)); return [n, expr]; });
-    const dest = {configmap: ['configmap_name', 'namespace'], local: ['package_path'], none: []}[C.tfdest] || [];
-    dest.forEach(d => needed.add(d));
-    const vars = TFVARS.filter(t => needed.has(t[0]));
-
-    const template = raw
-      .replace(/\$\{/g, () => '$${').replace(/%\{/g, () => '%%{')                 // texte littéral
-      .replace(/⟦(.*?)⟧/g, (m, e) => '${' + e + '}')
-      .replace(/⟪(.*?)⟫/g, (m, d) => '%{ ' + d + ' ~}');
-
-    const voie = OPTIONS.find(o => o.id === C.mode).title;
-    const date = new Date().toLocaleDateString('fr-CH');
-    const main = [
-      `# ASKOHEAT+ 2.0 – package Home Assistant en Terraform, généré par le simulateur (${date})`,
-      `# Voie : ${voie}`,
-      `# Connexion : ${C.link === 'modbus' ? 'Modbus YAML (hub « askoheat »)' : 'intégration Askoheat+ (HACS)'}` +
-        (C.mode !== 'step' ? ` · compteur : ${C.meter === 'two' ? 'soutirage + injection' : 'capteur signé'} en ${C.unit}` : ''),
-      '#',
-      '# Les valeurs se règlent dans askoheat.auto.tfvars, puis terraform apply. Changer la voie, la connexion ou le type',
-      '# de compteur demande de régénérer askoheat.yaml.tftpl dans le simulateur.',
-      '',
-      'locals {',
-      '  askoheat_package = templatefile("${path.module}/askoheat.yaml.tftpl", {',
-      ...pad(map).map(l => '    ' + l),
-      '  })',
-      '}',
-      '',
-    ];
-    if (C.tfdest === 'configmap') main.push(
-      '# À monter dans le pod de HA sur /config/packages (homeassistant: packages: !include_dir_named packages).',
-      '# Ou ajouter "askoheat.yaml" = local.askoheat_package à la ConfigMap de packages existante.',
-      'resource "kubernetes_config_map_v1" "askoheat_package" {',
-      '  metadata {',
-      '    name      = var.askoheat_configmap_name',
-      '    namespace = var.askoheat_namespace',
-      '  }',
-      '  data = {',
-      '    "askoheat.yaml" = local.askoheat_package',
-      '  }',
-      '}');
-    if (C.tfdest === 'local') main.push(
-      '# Fournisseur hashicorp/local. Le fichier doit arriver dans le dossier packages de HA.',
-      'resource "local_file" "askoheat_package" {',
-      '  filename = var.askoheat_package_path',
-      '  content  = local.askoheat_package',
-      '}');
-    if (C.tfdest === 'none') main.push(
-      '# À reprendre dans votre propre ressource, par ex. data = { "askoheat.yaml" = local.askoheat_package }',
-      'output "askoheat_package" {',
-      '  value = local.askoheat_package',
-      '}');
-
-    const decl = ['# Variables du package ASKOHEAT+ : valeurs dans askoheat.auto.tfvars', ''];
-    vars.forEach(([n, type, desc, , val]) => {
-      decl.push(`variable "askoheat_${n}" {`, `  description = ${hcl(desc)}`, `  type        = ${type}`);
-      if (val) decl.push('  validation {', `    condition     = ${val.cond.replace(/%/g, `var.askoheat_${n}`)}`,
-                         `    error_message = ${hcl(val.msg)}`, '  }');
-      decl.push('}', '');
-    });
-    const tfvars = ['# ASKOHEAT+ : seul fichier à modifier, puis terraform apply', '',
-      ...pad(vars.map(([n, , desc, get]) => [`askoheat_${n}`, hcl(get())]))];
-    return [
-      {name: 'askoheat.auto.tfvars', text: tfvars.join('\n') + '\n'},
-      {name: 'askoheat_variables.tf', text: decl.join('\n')},
-      {name: 'askoheat.tf', text: main.join('\n') + '\n'},
-      {name: 'askoheat.yaml.tftpl', text: template},
-    ];
-  }
-
-  function outputFiles() {
-    return C.format === 'terraform' ? terraformFiles() : [{name: 'askoheat.yaml', text: yaml()}];
-  }
+  function gridEntity() { return needGridTemplate() ? 'sensor.askoheat_reseau' : C.signed; }
 
   // Archive zip sans compression (plusieurs fichiers en un téléchargement)
   const CRC = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -940,9 +650,10 @@
       : files.map((f, i) => `<button class="${i === C.tffile ? 'sel' : 'ghost'}" data-file="${i}">${f.name}</button>`).join('');
     $('cfg-yaml').textContent = files[files.length === 1 ? 0 : C.tffile].text;
     $('cfg-note').innerHTML = C.format === 'terraform'
-      ? `Placez les quatre fichiers dans votre module Terraform. <b>Seul <code>askoheat.auto.tfvars</code> se modifie ensuite</b> (adresse, capteurs,
-         réserve, température minimale…), puis <code>terraform apply</code> et un redémarrage de HA si la connexion Modbus change.
-         Le bouton Télécharger fournit les quatre fichiers dans une archive zip.`
+      ? `Placez ces fichiers dans votre module Terraform (le template dans <code>packages/</code>). <b>Seul <code>askoheat.auto.tfvars</code>
+         se modifie ensuite</b> : connexion, voie, adresse, capteurs, réserve, température minimale…, puis <code>terraform apply</code>
+         et un redémarrage de HA (un nouveau hub Modbus ne se charge pas à chaud). Sans ressource choisie, utilisez
+         <code>local.askoheat_package</code> dans votre ConfigMap de packages. Télécharger fournit tous les fichiers dans une archive zip.`
       : `À placer dans <code>config/packages/askoheat.yaml</code>, avec <code>homeassistant: packages: !include_dir_named packages</code> dans <code>configuration.yaml</code>.
          Vérifiez dans Outils de développement → YAML, puis redémarrez HA (l'intégration Modbus ne se recharge pas à chaud).`;
     warnings();
@@ -985,10 +696,28 @@
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
+  // Import d'un askoheat.auto.tfvars
+  $('cfg-import').onclick = () => $('cfg-import-file').click();
+  $('cfg-import-file').onchange = async e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    const r = importTfvars(await f.text());
+    e.target.value = '';
+    const msg = [`<b>${f.name}</b> : ${r.count} variable${r.count > 1 ? 's' : ''} importée${r.count > 1 ? 's' : ''}.`];
+    if (r.missing.length) msg.push(`Absentes (valeurs actuelles conservées) : ${r.missing.map(n => `<code>askoheat_${n}</code>`).join(', ')}.`);
+    if (r.unknown.length) msg.push(`Ignorées : ${r.unknown.map(n => `<code>${n}</code>`).join(', ')}.`);
+    if (r.errors.length) msg.push(r.errors.join(' · '));
+    $('cfg-import-result').innerHTML = `<div class="warnbox" style="border-color:var(--${r.count && !r.errors.length ? 'series-1' : 'warn'})">${msg.join('<br>')}</div>`;
+    sync();
+  };
   $('cfg-files').addEventListener('click', e => {
     const b = e.target.closest('[data-file]');
     if (b) { C.tffile = +b.dataset.file; sync(); }
   });
   document.querySelectorAll('[data-yaml]').forEach(b => b.onclick = () => b.dataset.yaml === 'copy' ? copyYaml(b) : downloadYaml());
   sync();
+  // Template et fichiers Terraform servis par le simulateur (même contenu que le dossier terraform/ du dépôt)
+  Promise.all(Object.entries(SRC_FILES).map(([k, f]) => fetch(f).then(r => { if (!r.ok) throw new Error(f); return r.text(); }).then(t => SRC[k] = t)))
+    .then(sync)
+    .catch(e => { $('cfg-yaml').textContent = `# Impossible de charger ${e.message}`; });
 })();

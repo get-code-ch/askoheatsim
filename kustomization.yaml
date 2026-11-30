@@ -19,3 +19,7 @@ configMapGenerator:
       - trace.js
       - config.js
       - history.js
+      # à plat dans /app (une clé de ConfigMap ne contient pas de /) : le serveur les retrouve par leur nom
+      - terraform/askoheat.tf
+      - terraform/askoheat_variables.tf
+      - terraform/packages/askoheat.yaml.tftpl
