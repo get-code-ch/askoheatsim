@@ -5,6 +5,7 @@ avant l'installation. Une page web montre l'état du chauffe-eau.
 
 - `askoheat_sim.py` : serveur Modbus TCP + modèle thermique + serveur web (Python ≥ 3.10, aucune dépendance)
 - `household.py` : profil du ménage (puisages, consommation de la maison, production PV)
+- `meteo.py` : mesures MeteoSuisse (rayonnement, température) de la station la plus proche, pour la météo réelle
 - `registers.py` : blocs paramètres (400-455) et configuration (500-599), valeurs par défaut et encodage
 - `index.html`, `app.js`, `trace.js`, `config.js` : interface web en trois onglets
 - `kustomization.yaml` + `k8s/deployment.yaml` : déploiement sur le cluster (pas d'image à construire)
@@ -95,7 +96,8 @@ docker run -d --name askoheatsim --restart unless-stopped -p 8080:8080 -p 502:50
 - **Échanges Modbus** : chaque transaction (requête ▶ en bleu, réponse ◀ en vert, exception en rouge), avec l'en-tête
   MBAP grisé et, à côté des octets bruts, chaque registre interprété (nom, valeur avec unité, flags d'état en clair,
   float32, numéro de série). Détail de la transaction sélectionnée au-dessus du tableau ; registres principaux et
-  journal du simulateur en dessous. Filtres, pause, export texte. Les IP des clients ne sont pas
+  journal du simulateur en dessous. Filtres, pause, export texte. « Effacer » vide la trace sur le simulateur :
+  elle disparaît pour tous les visiteurs et ne revient pas au rechargement de la page. Les IP des clients ne sont pas
   affichées (« client A », « client B »…), car la page est publique.
 - **Configuration Home Assistant** : les voies de pilotage de l'ASKOHEAT+ (320 injection, 319 consigne, 318 étage,
   0-10 V via Shelly) en accordéon, avec avantages et inconvénients (la voie choisie s'ouvre seule), les fonctions
@@ -137,7 +139,12 @@ au compteur :
   HA lui envoie : les données réelles de consommation dans HA ne sont jamais modifiées. À utiliser en temps réel (×1).
 - **Autonome** : le port Modbus est fermé (connexions coupées, nouvelles connexions refusées) ; rien n'est échangé
   avec Home Assistant, dont les entités Askoheat passent « indisponible ». Le simulateur calcule la mesure lui-même :
-  maison + corps de chauffe − PV, à partir du profil. Fonctionne à toutes les vitesses (×1 à ×1440).
+  maison + corps de chauffe − PV, à partir du profil. Un **gestionnaire d'énergie simulé** joue alors le rôle de HA :
+  toutes les 10 s simulées, il écrit par Modbus (trame FC6 complète, traitée comme celle d'un client TCP et visible
+  dans la trace sous « gestionnaire simulé ») soit la **consigne 319** calculée comme dans le package HA (charge
+  actuelle − mesure − réserve, plafonnée à 3500 W, 250 W sous le minimum), soit la **mesure 320** du compteur simulé.
+  Voie, réserve et minimum se règlent dans le tiroir et sont conservés. Fonctionne à toutes les vitesses (×1 à ×1440) ;
+  en accéléré, la trace n'affiche qu'une écriture par seconde réelle (les autres sont comptées en remarque).
 
 Les commandes reçues de HA (318-320 / 200-202) sont effacées à chaque changement de mode.
 
@@ -148,6 +155,22 @@ Les commandes reçues de HA (318-320 / 200-202) sont effacées à chaque changem
 Préréglages (couple, famille de 3, famille de 5, retraités) et réglages fins : adultes, enfants, type et durée de douche,
 bains par semaine, douches le soir, mode de vie (heure du lever, week-end), télétravail, lave-vaisselle / lave-linge
 raccordés à l'eau chaude, vacances, PV (kWc, orientation, météo) et consommation de base.
+
+### Météo réelle (MeteoSuisse)
+
+Météo « réelle (MeteoSuisse) » : on choisit une localité ou un NPA (recherche geo.admin.ch, `GET /api/places?q=`) ;
+le simulateur prend la station SwissMetNet la plus proche qui mesure le rayonnement (~135 stations) et télécharge ses
+mesures au pas de 10 min depuis 2020 (données ouvertes MeteoSuisse, sans clé : rayonnement global `gre000z0`, diffus
+`ods000z0` quand la station le mesure, température `tre200s0`). La production PV est calculée sur le plan des modules
+(sud 30° ou est-ouest 15°) : décomposition direct / diffus (Erbs quand le diffus n'est pas mesuré), position du soleil
+au lieu choisi, pertes de 15 % et −0,4 %/°C de température des cellules.
+
+- Instant simulé mesuré : valeurs interpolées entre deux mesures de 10 min.
+- Sans mesure (futur, temps accéléré, heures d'aujourd'hui pas encore publiées) : même date et heure d'une année
+  précédente (« rejeu », indiqué dans la page) ; avant 2020 ou pendant le chargement : modèle synthétique.
+- Mesures du jour rafraîchies toutes les 10 min, de l'année quelques fois par jour. Les années passées (~44 Mo à
+  télécharger) sont gardées sous forme compacte (~4 Mo) dans `meteo/` à côté de `STATE_FILE`.
+- Le pod doit pouvoir joindre `data.geo.admin.ch` et `api3.geo.admin.ch` en HTTPS.
 
 Les puisages sont tirés au hasard avec une graine fixe : un même jour simulé donne les mêmes puisages, quelle que soit
 la vitesse. Le débit est demandé à 40 °C au robinet ; le chauffe-eau ne fournit que la part chaude du mélange. Quand

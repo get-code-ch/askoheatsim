@@ -1,7 +1,7 @@
 // Onglet Échanges Modbus : trames brutes entre les clients (Home Assistant) et le simulateur.
 (() => {
   const MAX = 3000;
-  let frames = [], last = 0, paused = false, selected = null, pending = 0;
+  let frames = [], last = 0, paused = false, selected = null, pending = 0, cleared = 0;
   const known = new Set();
 
   // Trame hexadécimale : en-tête MBAP (7 octets) grisé, code fonction en gras. Les espaces entre
@@ -187,8 +187,8 @@
       const fc = parseInt(b[7], 16);
       if (fc & 0x80) lines.push(`        fonction ${fc & 0x7f} en erreur, code d'exception ${parseInt(b[8], 16)}`);
     };
-    part('▶ Requête (HA → simulateur)', f.req);
-    part('◀ Réponse (simulateur → HA)', f.resp);
+    part('▶ Requête (client → appareil)', f.req);
+    part('◀ Réponse (appareil → client)', f.resp);
     if (f.values && f.addr !== null) {
       lines.push('Registres (adresse, mots hexadécimaux, interprétation) :');
       fields(f.addr, f.values).forEach(x =>
@@ -203,6 +203,12 @@
       const r = await fetch('/api/frames?after=' + last);
       const d = await r.json();
       if (d.last < last) { frames = []; }        // simulateur redémarré
+      if (d.cleared > cleared) {                 // trace effacée (ici ou depuis un autre navigateur)
+        frames = frames.filter(f => f.seq > d.cleared); selected = null;
+        if (!frames.length) $('tab-count').textContent = '';
+        render();
+      }
+      cleared = d.cleared || 0;
       last = d.last;
       if (d.frames.length) {
         if (paused) pending += d.frames.length;
@@ -229,7 +235,12 @@
     $('t-pause').classList.toggle('sel', paused);
     render();
   };
-  $('t-clear').onclick = () => { frames = []; selected = null; $('tab-count').textContent = ''; render(); };
+  // Purge côté serveur : la trace est partagée, elle disparaît aussi pour les autres visiteurs
+  $('t-clear').onclick = async () => {
+    frames = []; selected = null; $('tab-count').textContent = ''; render();
+    $('t-detail').innerHTML = '<span class="muted">Cliquez sur une ligne du tableau.</span>';
+    try { await fetch('/api/control', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({clear_frames: true})}); } catch (e) {}
+  };
   $('t-export').onclick = () => {
     const txt = frames.map(f => [f.t, f.client, f.req ? '> ' + f.req : '', f.resp ? '< ' + f.resp : '', f.desc + valuesText(f), f.note || '']
       .filter(Boolean).join('  ')).join('\n');

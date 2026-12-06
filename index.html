@@ -161,6 +161,14 @@ canvas { width: 100%; display: block; }
 .tank-svg { display: block; max-width: 240px; margin: 0 auto; }
 .tank-svg text { font: 600 13px system-ui, sans-serif; fill: #fff; }
 .note { font-size: 12px; color: var(--text-secondary); margin-top: 8px; }
+.place-wrap { position: relative; }
+.place-wrap input { width: 100%; box-sizing: border-box; }
+.place-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 5; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; margin-top: 2px; box-shadow: 0 6px 18px rgba(0,0,0,.15); overflow: hidden; }
+.place-list button { display: block; width: 100%; text-align: left; border: none; border-radius: 0; background: none; padding: 6px 10px; font-size: 13px; }
+.place-list button:hover, .place-list button:focus { background: var(--surface-2); }
+#ems-box h3 { margin-top: 12px; }
+#ems-box .grid2 { margin-top: 8px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
 .grid2 label { margin-top: 8px; }
 .grid2 select, .grid2 input { width: 100%; }
@@ -285,7 +293,7 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
     <div class="kpi"><span>Bride</span><b id="k-low">—</b></div>
     <div class="kpi"><span>Eau à 40 °C</span><b id="k-l40">—</b></div>
     <div class="kpi"><span>Corps de chauffe</span><b id="k-load">—</b></div>
-    <div class="kpi" title="Production du ménage simulé (Réglages → Ménage), pas celle d'une installation réelle"><span>Production PV <em class="simtag">simulé</em></span><b id="k-pv">—</b></div>
+    <div class="kpi" id="kpi-pv" title="Production du ménage simulé (Réglages → Ménage), pas celle d'une installation réelle"><span>Production PV <em class="simtag">simulé</em></span><b id="k-pv">—</b></div>
     <div class="kpi" title="Consommation du ménage simulé (Réglages → Ménage), pas celle d'une installation réelle"><span>Maison <em class="simtag">simulé</em></span><b id="k-house">—</b></div>
     <div class="kpi" title="Bilan du ménage simulé : maison + corps de chauffe − PV"><span>Réseau <em class="simtag">simulé</em></span><b id="k-grid">—</b></div>
     <div class="kpi-actions">
@@ -362,7 +370,7 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
       </div>
       <div class="cmds">
         <span>318 étage <b id="c-step">—</b></span><span>319 consigne <b id="c-sp">—</b></span>
-        <span>320 injection <b id="c-fi">—</b></span><span>HA a envoyé <b id="c-ha">—</b></span>
+        <span>320 injection <b id="c-fi">—</b></span><span><span id="c-ha-l">HA a envoyé</span> <b id="c-ha">—</b></span>
       </div>
       </section>
       <section class="card">
@@ -412,6 +420,17 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
         <button data-mode="pilote" role="radio">Piloté par HA</button><button data-mode="autonome" role="radio">Autonome</button>
       </div>
       <div class="switch-card" id="comp-explain"></div>
+      <div id="ems-box" hidden>
+        <h3>Gestionnaire d'énergie simulé</h3>
+        <div class="seg mode-seg" role="radiogroup" aria-label="Voie du gestionnaire simulé">
+          <button data-ems="setpoint" role="radio">Consigne (319)</button><button data-ems="feedin" role="radio">Injection (320)</button>
+        </div>
+        <div class="grid2" id="ems-params">
+          <div><label>Réserve (W)</label><input type="number" id="i-ems-reserve" min="0" max="3500" step="50"></div>
+          <div><label>Minimum (W)</label><input type="number" id="i-ems-minimum" min="0" max="3500" step="100"></div>
+        </div>
+        <div class="note" id="ems-note"></div>
+      </div>
       </div>
     </details>
     <details class="dsec" data-dsec="sim">
@@ -470,10 +489,21 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
           <option value="sud">sud</option><option value="est-ouest">est-ouest</option></select></div>
         <div><label>Météo</label><select data-h="weather">
           <option value="soleil">ensoleillé</option><option value="variable">variable</option>
-          <option value="couvert">couvert</option></select></div>
+          <option value="couvert">couvert</option><option value="réelle">réelle (MeteoSuisse)</option></select></div>
         <div><label>Consommation de base (W)</label><input type="number" data-h="base_w" min="0" max="3000" step="50"></div>
       </div>
-      <div class="note">Utilisés pour la mesure simulée (case décochée) ; affichés pour information sinon.</div>
+      <div id="meteo-box" hidden>
+        <label for="i-place">Lieu (localité ou NPA)</label>
+        <div class="place-wrap">
+          <input type="search" id="i-place" placeholder="p. ex. 1700 ou Sion" autocomplete="off" spellcheck="false">
+          <div class="place-list" id="place-list" hidden></div>
+        </div>
+        <div class="note" id="meteo-info"></div>
+        <div class="note">Rayonnement et température mesurés toutes les 10 min par la station SwissMetNet la plus proche.
+          Sans mesure pour l'instant simulé (futur, temps accéléré), le même jour d'une année précédente est rejoué ;
+          avant 2020, retour au modèle synthétique. Données : <a href="https://www.meteosuisse.admin.ch" target="_blank" rel="noopener">MeteoSuisse</a> (données ouvertes).</div>
+      </div>
+      <div class="note">Utilisés pour la mesure simulée (mode autonome) ; affichés pour information en mode piloté.</div>
       </div>
     </details>
     <details class="dsec" data-dsec="entrees">
@@ -574,7 +604,7 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
       <label class="check"><input type="checkbox" id="t-group" checked> Regrouper les lectures identiques</label>
       <input type="text" id="t-addr" placeholder="Registre (ex. 202)" style="width:150px">
       <button id="t-pause">Pause</button>
-      <button id="t-clear">Effacer</button>
+      <button id="t-clear" title="Efface la trace sur le simulateur, pour tous les visiteurs">Effacer</button>
       <button id="t-export">Exporter</button>
       <span class="muted" id="t-stats"></span>
     </div>

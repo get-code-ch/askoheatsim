@@ -18,6 +18,7 @@ configMapGenerator:
     files:
       - askoheat_sim.py
       - household.py
+      - meteo.py
       - registers.py
       - index.html
       - app.js

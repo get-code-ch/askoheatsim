@@ -64,7 +64,8 @@ function render() {
   $('k-low').textContent = fmt(S.t_low) + ' °C';
   $('k-l40').innerHTML = S.litres_40 + '<small> L</small>';
   $('k-load').innerHTML = fmtW(S.load_w) + ` <small>ét. ${S.step}</small>`;
-  $('k-pv').textContent = fmtKW(S.pv_w);
+  $('k-pv').innerHTML = fmtKW(S.pv_w) + meteoTag();
+  $('kpi-pv').title = meteoText() || 'Production du ménage simulé (Réglages → Ménage), pas celle d\'une installation réelle';
   $('k-house').textContent = fmtKW(S.house_w);
   $('k-grid').innerHTML = `<span class="${S.grid_w < 0 ? 'ok' : S.grid_w > 0 ? 'warn' : ''}">${S.grid_w > 0 ? '+' : ''}${fmtKW(S.grid_w)}</span>` +
     ` <small>${S.grid_w < 0 ? 'injection' : S.grid_w > 0 ? 'soutirage' : ''}</small>`;
@@ -128,9 +129,11 @@ function render() {
   }
   $('c-step').textContent = S.cmd.step;
   $('c-sp').textContent = S.cmd.setpoint + ' W';
-  $('c-fi').textContent = S.cmd.feedin_active ? S.cmd.feedin + ' W' + (S.compensate ? '' : ' (simulée)') : '—';
-  $('c-ha').innerHTML = S.cmd.ha_feedin === null ? '—'
-    : S.cmd.ha_feedin + ' W' + (S.compensate ? '' : ' <span class="muted">ignorée</span>');
+  $('c-fi').textContent = S.cmd.feedin_active ? S.cmd.feedin + ' W' : '—';
+  $('c-ha-l').textContent = S.compensate ? 'HA a envoyé' : 'Gestionnaire simulé';
+  $('c-ha').innerHTML = S.compensate
+    ? (S.cmd.ha_feedin === null ? '—' : S.cmd.ha_feedin + ' W')
+    : (S.ems.last ? `${S.ems.last.addr} = ${S.ems.last.value} W` : '—');
 
   // Ligne d'information sous le bandeau
   // Ce que HA envoie dépend de la voie : seule l'injection (320) transmet une mesure réelle du compteur
@@ -141,7 +144,7 @@ function render() {
       : 'Home Assistant lit l\'état en Modbus';
   $('g-note').textContent = S.compensate
     ? `Mode piloté : ${via} (${S.clients.length} client${S.clients.length > 1 ? 's' : ''}). PV, maison et réseau affichés ici viennent du ménage simulé (Réglages → Ménage), pas de l'installation réelle : seule la chauffe est commune.`
-    : 'Mode autonome : port Modbus fermé, aucun échange avec Home Assistant. PV, maison et réseau viennent du ménage simulé (réseau = maison + corps de chauffe − PV).';
+    : `Mode autonome : port Modbus fermé, aucun échange avec Home Assistant. Un gestionnaire d'énergie simulé écrit ${S.ems.mode === 'feedin' ? 'la mesure du compteur simulé dans 320' : 'une consigne calculée sur le surplus dans 319'} toutes les 10 s simulées (visible dans Échanges Modbus). PV, maison et réseau viennent du ménage simulé (réseau = maison + corps de chauffe − PV)${S.meteo.enabled && S.meteo.station ? ', PV d\'après la météo mesurée à ' + S.meteo.station.name : ''}.`;
   $('g-loads').innerHTML = S.house_loads.length ? 'Appareils en marche : ' + S.house_loads.map(l => `<span class="pill">${esc(l)}</span>`).join('') : '';
   if (document.activeElement !== $('i-speed')) $('i-speed').value = String(S.speed);
   renderSettings();
@@ -174,8 +177,18 @@ function renderSettings() {
        <div class="note">Le simulateur ne fait que lire ce que HA lui envoie : les données réelles de consommation dans HA (compteur, tableau Énergie)
        ne sont jamais modifiées. À utiliser en temps réel (×1), HA écrivant toutes les 10 s réelles.</div>`
     : `<b>Autonome.</b> Le port Modbus est fermé : aucune donnée n'est échangée avec Home Assistant, dont les entités Askoheat passent
-       « indisponible ». Le simulateur calcule lui-même la mesure au compteur (maison + corps de chauffe − production PV) à partir du profil du ménage.
-       <div class="note">Fonctionne à toutes les vitesses (×1 à ×1440). Les commandes reçues de HA sont effacées au changement de mode.</div>`;
+       « indisponible ». Le simulateur calcule la mesure au compteur (maison + corps de chauffe − production PV) à partir du profil du ménage,
+       et un gestionnaire d'énergie simulé la transmet à l'appareil <b>par Modbus</b>, comme le ferait le package HA : mêmes trames,
+       même logique, visibles dans l'onglet Échanges Modbus (client « gestionnaire simulé »).
+       <div class="note">Fonctionne à toutes les vitesses (×1 à ×1440) ; en accéléré, la trace n'affiche qu'une écriture par seconde.
+       Les commandes reçues de HA sont effacées au changement de mode.</div>`;
+  $('ems-box').hidden = S.compensate;
+  document.querySelectorAll('[data-ems]').forEach(b => b.setAttribute('aria-checked', b.dataset.ems === S.ems.mode));
+  $('ems-params').hidden = S.ems.mode !== 'setpoint';
+  $('ems-note').textContent = S.ems.mode === 'setpoint'
+    ? 'Consigne = charge actuelle − mesure du compteur − réserve, plafonnée à 3500 W ; sous le minimum, 250 W (= arrêt, la température minimale reste maintenue).'
+    : 'Recopie la mesure du compteur simulé (négative = injection) : l\'appareil choisit lui-même l\'étage.';
+  [['i-ems-reserve', 'reserve'], ['i-ems-minimum', 'minimum']].forEach(([id, k]) => { if (document.activeElement !== $(id)) $(id).value = S.ems[k]; });
   $('speed-note').textContent = S.compensate && S.speed > 1
     ? '· En accéléré, HA écrit toutes les ' + fmt(10 * S.speed / 60, 0) + ' min simulées : passez en mode autonome pour une simulation fidèle.'
     : '';
@@ -197,6 +210,10 @@ function renderSettings() {
     if (el.type === 'checkbox') el.checked = !!v; else el.value = String(v);
   });
   document.querySelectorAll('[data-preset]').forEach(b => b.classList.toggle('sel', b.dataset.preset === H.preset));
+  // Météo réelle
+  $('meteo-box').hidden = H.weather !== 'réelle';
+  if (document.activeElement !== $('i-place') && $('place-list').hidden) $('i-place').value = H.meteo_place || '';
+  $('meteo-info').innerHTML = meteoInfoHtml();
 
   // Entrées
   $('b-hp').textContent = 'Contact PAC : ' + (S.hp_request ? 'fermé' : 'ouvert');
@@ -373,6 +390,70 @@ document.querySelectorAll('[data-h]').forEach(el => el.addEventListener('change'
   const v = el.type === 'checkbox' ? el.checked : el.type === 'number' || k === 'evening_share' ? +el.value : el.value;
   post({household: {[k]: v}});
 }));
+
+// ------------------------------------------------------------------ météo réelle
+const dmy = iso => iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)} ${iso.slice(11, 16)}` : '';
+function meteoText() {
+  const M = S.meteo;
+  if (!M || !M.enabled) return '';
+  if (M.status === 'chargement') return 'Météo réelle : chargement des mesures MeteoSuisse… (modèle synthétique en attendant)';
+  if (M.status === 'erreur') return 'Météo réelle indisponible (' + M.error + ') : modèle synthétique';
+  if (!M.source) return 'Météo réelle : pas de mesure pour cette date (avant 2020) : modèle synthétique';
+  const st = M.station ? `${M.station.name} (${M.station.abbr})` : '';
+  return `Météo réelle, station ${st} : ` + (M.replay ? `rejeu des mesures du ${dmy(M.source)}` : `mesures du ${dmy(M.source)}`) +
+    ` · ${M.ghi} W/m²` + (M.temp !== null ? ` · ${fmt(M.temp)} °C` : '');
+}
+function meteoTag() {
+  const M = S.meteo;
+  if (!M || !M.enabled) return '';
+  if (M.status !== 'ok' || !M.source) return ' <small>synth.</small>';
+  return ` <small>${esc(M.station ? M.station.abbr : '')}${M.replay ? ' ' + M.source.slice(0, 4) : ''}</small>`;
+}
+function meteoInfoHtml() {
+  const M = S.meteo;
+  if (!M.enabled) return '';
+  let h = '';
+  if (M.station) h += `Station <b>${esc(M.station.name)}</b> (${esc(M.station.abbr)}, ${esc(M.station.canton)}, ${M.station.alt} m) à ${fmt(M.station.km, 0)} km`;
+  if (M.status === 'chargement') h += (h ? ' · ' : '') + 'chargement des mesures…';
+  else if (M.status === 'erreur') h += (h ? ' · ' : '') + `<span class="warn">indisponible : ${esc(M.error)}</span>`;
+  else if (M.last) h += ` · dernière mesure ${dmy(M.last)}`;
+  if (M.status === 'ok') h += '<br>' + esc(meteoText());
+  return h;
+}
+let placeTimer = null, placeSeq = 0;
+function placeList(items) {
+  const L = $('place-list');
+  L.innerHTML = items.map((p, i) => `<button type="button" data-i="${i}">${esc(p.label)}</button>`).join('');
+  L.hidden = !items.length;
+  L.querySelectorAll('button').forEach(b => b.onmousedown = e => {
+    e.preventDefault();
+    const p = items[+b.dataset.i];
+    $('i-place').value = p.label; L.hidden = true; $('i-place').blur();
+    post({meteo_place: p});
+  });
+}
+$('i-place').oninput = () => {
+  clearTimeout(placeTimer);
+  const q = $('i-place').value.trim(), seq = ++placeSeq;
+  if (q.length < 2) { placeList([]); return; }
+  placeTimer = setTimeout(async () => {
+    try {
+      const r = await fetch('/api/places?q=' + encodeURIComponent(q));
+      const items = r.ok ? await r.json() : [];
+      if (seq === placeSeq) placeList(items);
+    } catch (e) { placeList([]); }
+  }, 250);
+};
+$('i-place').onkeydown = e => {
+  if (e.key === 'Enter') { const b = $('place-list').querySelector('button'); if (b) b.onmousedown(e); }
+  if (e.key === 'Escape') { $('place-list').hidden = true; e.stopPropagation(); }
+};
+$('i-place').onblur = () => setTimeout(() => $('place-list').hidden = true, 150);
+
+// ------------------------------------------------------------------ gestionnaire simulé
+document.querySelectorAll('[data-ems]').forEach(b => b.onclick = () => post({ems: {mode: b.dataset.ems}}));
+$('i-ems-reserve').onchange = () => post({ems: {reserve: +$('i-ems-reserve').value}});
+$('i-ems-minimum').onchange = () => post({ems: {minimum: +$('i-ems-minimum').value}});
 
 async function poll() {
   try { const r = await fetch('/api/state'); S = await r.json(); render(); } catch (e) {}

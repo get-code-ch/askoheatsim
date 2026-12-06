@@ -10,7 +10,7 @@ Bibliothèque standard uniquement.
 
 import math
 import random
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 T_TAP = 40.0          # température d'usage au robinet (°C)
 LAT = 46.8            # latitude (Plateau suisse)
@@ -49,7 +49,11 @@ DEFAULT_PROFILE = {
     # Variante maison + PV (utilisée quand le simulateur fournit lui-même la valeur d'injection)
     "pv_kwp": 10.0,
     "pv_orientation": "sud",  # sud / est-ouest
-    "weather": "variable",    # soleil / variable / couvert
+    "weather": "variable",    # soleil / variable / couvert / réelle (mesures MeteoSuisse, voir meteo.py)
+    "meteo_place": "",        # météo réelle : localité choisie, ses coordonnées et la station la plus proche
+    "meteo_lat": 46.8,
+    "meteo_lon": 7.0,
+    "meteo_station": "",
     "base_w": 250,            # veille, frigo, réseau…
     "seed": 42,
 }
@@ -59,7 +63,7 @@ INT_KEYS = {"adults": (0, 8), "children": (0, 8), "shower_min": (2, 30), "baths_
 FLOAT_KEYS = {"evening_share": (0.0, 1.0), "pv_kwp": (0.0, 30.0)}
 BOOL_KEYS = {"enabled", "dishwasher_hot", "washer_hot", "homeoffice", "weekend_late", "away"}
 CHOICES = {"shower": set(SHOWER_LPM), "lifestyle": set(WAKE),
-           "pv_orientation": {"sud", "est-ouest"}, "weather": {"soleil", "variable", "couvert"},
+           "pv_orientation": {"sud", "est-ouest"}, "weather": {"soleil", "variable", "couvert", "réelle"},
            "preset": set(PRESETS) | {"perso"}}
 
 
@@ -69,6 +73,12 @@ class Household:
         self.p = dict(DEFAULT_PROFILE)
         self.start = datetime.now(tz).replace(second=0, microsecond=0)
         self._days: dict[int, dict] = {}
+        self.meteo = None             # meteo.Meteo, fourni par le simulateur
+        self.meteo_info = None        # dernière mesure utilisée (ou None : modèle synthétique)
+
+    def set_place(self, label: str, lat: float, lon: float, station: str):
+        self.p.update(meteo_place=str(label)[:80], meteo_lat=round(float(lat), 5),
+                      meteo_lon=round(float(lon), 5), meteo_station=str(station)[:8])
 
     # -------------------------------------------------------------- réglages
     def update(self, d: dict) -> list[str]:
@@ -220,7 +230,16 @@ class Household:
     def pv_w(self, dt: datetime) -> float:
         """Production PV : position du soleil + orientation + météo (modèle simple)."""
         if self.p["pv_kwp"] <= 0:
+            self.meteo_info = None
             return 0.0
+        if self.p["weather"] == "réelle":
+            m = self.meteo.lookup(dt) if self.meteo else None
+            self.meteo_info = m
+            if m is not None:
+                return self._pv_measured(dt, m)
+            # pas de mesure (chargement, avant 2020…) : modèle synthétique « variable »
+        else:
+            self.meteo_info = None
         doy = dt.timetuple().tm_yday
         decl = math.radians(23.44) * math.sin(2 * math.pi * (284 + doy) / 365)
         # heure solaire ≈ heure légale − décalage UTC − 0.5 h (longitude ~7.5° E)
@@ -242,6 +261,33 @@ class Household:
             gain = 0.85 + 0.2 * abs(math.sin(ha))
         cloud = self._cloud(dt)
         return max(0.0, self.p["pv_kwp"] * clear * gain * cloud * 0.8)   # 0.85 : pertes onduleur, câbles, température
+
+    def _pv_measured(self, dt: datetime, m: dict) -> float:
+        """Production à partir du rayonnement global mesuré (W/m², plan horizontal)."""
+        ghi = m["ghi"]
+        if ghi <= 0:
+            return 0.0
+        e, n, u, doy = sun_vector(dt, self.p["meteo_lat"], self.p["meteo_lon"])
+        if u <= 0.02:
+            return 0.0
+        dhi = m["dhi"]
+        if dhi is None:                      # station sans rayonnement diffus : modèle d'Erbs
+            dhi = ghi * diffuse_fraction(ghi, u, doy)
+        dhi = min(max(dhi, 0.0), ghi)
+        dni = min((ghi - dhi) / max(u, 0.05), 1100.0)
+        if self.p["pv_orientation"] == "sud":
+            planes = ((30.0, 180.0, 1.0),)
+        else:
+            planes = ((15.0, 90.0, 0.5), (15.0, 270.0, 0.5))
+        poa = 0.0
+        for tilt, az, share in planes:
+            b, a = math.radians(tilt), math.radians(az)
+            cos_inc = e * math.sin(b) * math.sin(a) + n * math.sin(b) * math.cos(a) + u * math.cos(b)
+            poa += share * (dni * max(cos_inc, 0.0) + dhi * (1 + math.cos(b)) / 2
+                            + ghi * ALBEDO * (1 - math.cos(b)) / 2)
+        t_cell = (m["temp"] if m["temp"] is not None else 10.0) + 0.03 * poa
+        derate = 1 - 0.004 * (t_cell - 25)  # silicium cristallin : −0,4 %/°C
+        return max(0.0, self.p["pv_kwp"] * poa * 0.85 * derate)   # kWc × W/m² = W (1 kWc à 1000 W/m²)
 
     def _cloud(self, dt: datetime) -> float:
         weather = self.p["weather"]
@@ -267,6 +313,36 @@ class Household:
 
     def state(self) -> dict:
         return dict(self.p)
+
+
+ALBEDO = 0.2
+
+
+def sun_vector(dt: datetime, lat: float, lon: float) -> tuple[float, float, float, int]:
+    """Direction du soleil (est, nord, zénith ; vecteur unitaire) et jour de l'année."""
+    utc = dt.astimezone(timezone.utc)
+    doy = utc.timetuple().tm_yday
+    decl = math.radians(23.44) * math.sin(2 * math.pi * (284 + doy) / 365)
+    bb = 2 * math.pi * (doy - 81) / 364
+    eot = 9.87 * math.sin(2 * bb) - 7.53 * math.cos(bb) - 1.5 * math.sin(bb)      # équation du temps (min)
+    solar_h = utc.hour + utc.minute / 60 + utc.second / 3600 + lon / 15 + eot / 60
+    ha = math.radians(15 * (solar_h - 12))
+    la = math.radians(lat)
+    east = -math.cos(decl) * math.sin(ha)
+    north = math.sin(decl) * math.cos(la) - math.cos(decl) * math.sin(la) * math.cos(ha)
+    up = math.sin(la) * math.sin(decl) + math.cos(la) * math.cos(decl) * math.cos(ha)
+    return east, north, up, doy
+
+
+def diffuse_fraction(ghi: float, sin_el: float, doy: int) -> float:
+    """Part diffuse du rayonnement global (corrélation d'Erbs, indice de clarté kt)."""
+    i0 = 1361 * (1 + 0.033 * math.cos(2 * math.pi * doy / 365))
+    kt = min(max(ghi / (i0 * max(sin_el, 0.05)), 0.0), 1.0)
+    if kt <= 0.22:
+        return 1 - 0.09 * kt
+    if kt <= 0.8:
+        return 0.9511 - 0.1604 * kt + 4.388 * kt ** 2 - 16.638 * kt ** 3 + 12.336 * kt ** 4
+    return 0.165
 
 
 def tank_flow(tap_lpm: float, t_hot: float, t_cold: float) -> tuple[float, bool]:

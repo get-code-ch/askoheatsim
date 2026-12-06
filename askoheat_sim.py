@@ -6,6 +6,7 @@ Simulateur ASKOHEAT+ 2.0 (vendu par Domotec sous la référence DWP EHF 3.5 PV F
   (http://www.download.askoma.com/askofamily_plus/modbus/askoheat-modbus.html, v1.16)
 - Modèle thermique simple d'un chauffe-eau à deux couches (haut / bas)
 - Profil de ménage (household.py) : puisages, consommation de la maison, production PV
+  (modèle synthétique ou mesures MeteoSuisse de la station la plus proche, meteo.py)
 - Interface web (http://<hôte>:8080/) et API JSON (/api/state, /api/control, /api/frames, /api/grid,
   /api/history : 14 jours simulés au quart d'heure + bilans journaliers)
 
@@ -24,8 +25,11 @@ Variables d'environnement :
                 true  = mode piloté : HA envoie la mesure du vrai compteur (320 / 202), le simulateur
                         y ajoute sa propre charge ; le port Modbus est ouvert
                 false = mode autonome : le port Modbus est fermé, rien n'est échangé avec HA ;
-                        le simulateur calcule lui-même la mesure au compteur
+                        le simulateur calcule la mesure au compteur et un gestionnaire d'énergie
+                        simulé l'écrit par Modbus (319 consigne ou 320 injection), comme le package HA
   TZ_NAME       fuseau de l'horloge simulée (défaut Europe/Zurich)
+  Météo réelle (option du ménage) : mesures MeteoSuisse téléchargées depuis data.geo.admin.ch (meteo.py),
+                mises en cache dans <dossier de STATE_FILE>/meteo/ ; sans accès Internet : modèle synthétique.
   STATE_FILE    fichier JSON où l'état est sauvegardé (toutes les 10 s et à l'arrêt) et relu au
                 démarrage : configuration 500-599, mode, profil du ménage, températures, compteurs.
                 Absent = pas de persistance. Les variables ci-dessus ne servent alors qu'au premier
@@ -41,12 +45,14 @@ import signal
 import struct
 import sys
 import time
+import urllib.parse
 from collections import deque
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))     # household.py, à côté de ce fichier
 from household import Household, tank_flow  # noqa: E402
+import meteo  # noqa: E402
 from registers import config_defaults, f32_from, param_block, str_words, u32_words  # noqa: E402
 
 log = logging.getLogger("askoheatsim")
@@ -74,6 +80,9 @@ MAX_CLIENTS = 8                 # le vrai appareil accepte 8 connexions
 WATCHDOG_S = 60                 # registres 200-202 effacés après 60 s
 THERMOSTAT_HYST = 3.0           # °C
 SUBSTEP_S = 10.0                # pas de calcul maximal en temps simulé
+EMS_SRC = "gestionnaire simulé"  # client Modbus interne du mode autonome
+EMS_INTERVAL_S = 10.0           # cadence d'écriture du gestionnaire simulé (temps simulé, comme le package HA)
+EMS_MODES = ("setpoint", "feedin")
 HIST_BUCKET_S = 900             # historique multi-jours : un point par quart d'heure simulé
 HIST_DAYS = 14                  # jours conservés (historique et bilans journaliers)
 HIST_KEYS = ("up", "low", "heater", "pv", "house", "imp", "exp", "tap")
@@ -190,6 +199,16 @@ class Simulator:
         self.bucket = None               # quart d'heure en cours : {"k": index, "dt": s, sommes…}
         self.frames = deque(maxlen=2000) # trace Modbus
         self.frame_seq = 0
+        self.frames_cleared = 0          # dernière séquence effacée (purge partagée par tous les navigateurs)
+        # Gestionnaire d'énergie simulé (mode autonome) : écrit 319 ou 320 par Modbus, comme le package HA
+        self.ems_mode = "setpoint"
+        self.ems_reserve = 100
+        self.ems_minimum = 500
+        self.ems_next = 0.0              # temps simulé de la prochaine écriture
+        self.ems_trace_t = 0.0           # temps réel de la dernière trame affichée
+        self.ems_hidden = 0              # écritures non affichées depuis (vitesse accélérée)
+        self.ems_last = None             # dernière écriture {"addr", "value"}
+        self.ems_tid = 0
         self.started = time.time()
         self.event("Simulateur démarré")
 
@@ -262,6 +281,64 @@ class Simulator:
         self.last_cmd_write = None
         self.event(f"Registres 200-202 effacés ({why})")
 
+    # ------------------------------------------------- gestionnaire simulé
+    def ems_value(self) -> tuple[int, int]:
+        """(registre, valeur) que le package HA écrirait avec la mesure simulée."""
+        if self.ems_mode == "feedin":
+            return REG_EM_FEEDIN, max(-30000, min(30000, round(self.grid_w)))
+        # askoheat.yaml.tftpl, « Askoheat consigne calculée » : charge actuelle − mesure − réserve,
+        # bornée à la puissance maximale ; sous le minimum : 0 ; écriture max(consigne, 250)
+        target = min(max(self.load_w - self.grid_w - self.ems_reserve, 0), MAX_STEP * STEP_W)
+        value = int(target) if target >= self.ems_minimum else 0
+        return REG_EM_SETPOINT, max(value, 250)
+
+    def ems_tick(self):
+        """Une écriture FC6 du gestionnaire simulé, par le même chemin qu'un client Modbus TCP."""
+        addr, value = self.ems_value()
+        pdu = struct.pack(">BHH", 6, addr, u16(value))
+        resp, note = handle_pdu(pdu, EMS_SRC)
+        self.ems_last = {"addr": addr, "value": value}
+        now = time.monotonic()
+        if now - self.ems_trace_t < 1.0:     # vitesse accélérée : une trame affichée par seconde réelle
+            self.ems_hidden += 1
+            return
+        if self.ems_hidden:
+            extra = f"+{self.ems_hidden} écriture{'s' if self.ems_hidden > 1 else ''} non affichée" \
+                    f"{'s' if self.ems_hidden > 1 else ''} (vitesse ×{self.speed:g})"
+            note = f"{note}; {extra}" if note else extra
+        self.ems_trace_t, self.ems_hidden = now, 0
+        # Trame complète (en-tête MBAP compris), comme si le gestionnaire passait par le port TCP
+        self.ems_tid = (self.ems_tid + 1) & 0xFFFF
+        req = struct.pack(">HHHB", self.ems_tid, 0, len(pdu) + 1, 1) + pdu
+        out = struct.pack(">HHHB", self.ems_tid, 0, len(resp) + 1, 1) + resp
+        entry = describe(pdu, resp)
+        entry.update(client=EMS_SRC, tid=self.ems_tid, unit=1, req=req.hex(), resp=out.hex(), note=note)
+        self.trace(entry)
+
+    def set_ems(self, d: dict):
+        changed = []
+        if d.get("mode") in EMS_MODES and d["mode"] != self.ems_mode:
+            self.ems_mode = d["mode"]
+            # on repart de zéro : l'ancienne commande ne doit pas rester active
+            self.cmd_setpoint = self.cmd_feedin = 0
+            self.feedin_active = False
+            changed.append("voie " + ("consigne 319" if self.ems_mode == "setpoint" else "injection 320"))
+        if "reserve" in d:
+            self.ems_reserve = max(0, min(3500, int(d["reserve"])))
+            changed.append(f"réserve {self.ems_reserve} W")
+        if "minimum" in d:
+            self.ems_minimum = max(0, min(3500, int(d["minimum"])))
+            changed.append(f"minimum {self.ems_minimum} W")
+        if changed:
+            self.ems_next = self.sim_time         # écriture immédiate
+            self.event("Gestionnaire simulé : " + ", ".join(changed), "web")
+
+    def clear_frames(self):
+        self.frames.clear()
+        self.frames_cleared = self.frame_seq
+        self.ems_hidden = 0
+        self.event("Trace Modbus effacée", "web")
+
     # --------------------------------------------------------------- pilotage
     def decide_step(self) -> tuple[int, str, str | None]:
         # Priorités : hypothèse (la doc n'en donne pas) — secours > PAC > 0-10 V > 200 > 201 > 202
@@ -288,10 +365,10 @@ class Simulator:
             # et contient déjà la charge.
             eff = self.cmd_feedin + (self.load_w if self.compensate else 0)
             available = self.load_w - eff
-            src = "mesure simulée" if not self.compensate else "HA"
+            src = EMS_SRC if not self.compensate else "HA"
             step = max(0, min(MAX_STEP, math.floor(available / STEP_W)))
             if step or not self.enabled(IN_MIN_TEMP):
-                return step, f"injection (reg. 202, {src})", "feedin"
+                return step, f"injection (reg. 320/202, {src})", "feedin"
         # Maintien d'une température minimale (sonde de la bride), en dernier recours
         if self.enabled(IN_MIN_TEMP):
             if self.t_low < self.min_temp - (self.conf[593] & 0xFF or MIN_TEMP_HYST):
@@ -333,11 +410,13 @@ class Simulator:
         self.house_w, self.house_labels = self.house.house_w(now)
         self.pv_w = self.house.pv_w(now)
 
-        # Case décochée : la mesure au compteur est simulée et « câblée » sur 202
+        # Mode autonome : la mesure au compteur est simulée ; le gestionnaire simulé la transmet
+        # par Modbus (319 ou 320), comme le ferait HA
         if not self.compensate:
             self.grid_w = self.house_w + self.load_w - self.pv_w
-            self.cmd_feedin = max(-30000, min(30000, round(self.grid_w)))
-            self.feedin_active = True
+            if self.sim_time >= self.ems_next:
+                self.ems_next = self.sim_time + EMS_INTERVAL_S
+                self.ems_tick()
 
         step, mode, source = self.decide_step()
 
@@ -540,7 +619,7 @@ class Simulator:
     # ------------------------------------------------------------ persistance
     PERSIST = ("input_setting", "auto_off", "auto_off_min", "legio_temp", "min_temp", "compensate",
                "thermostat_max", "t_cold", "speed", "manual_lpm", "analog_v", "hp_request",
-               "t_low", "t_up", "energy_wh", "sim_time")
+               "t_low", "t_up", "energy_wh", "sim_time", "ems_mode", "ems_reserve", "ems_minimum")
 
     def snapshot(self) -> dict:
         d = {k: getattr(self, k) for k in self.PERSIST}
@@ -676,23 +755,24 @@ class Simulator:
         if a not in WRITABLE:
             return False, ""
         note = ""
+        ev = (lambda *_: None) if src == EMS_SRC else self.event   # 1 écriture / 10 s : pas dans le journal
         if a in (REG_STEP, REG_EM_STEP):
             self.cmd_step = v & 0x7
             self.last_cmd_write = time.monotonic()
-            self.event(f"Écriture reg. {a} = {v & 0x7} (étage)", src)
+            ev(f"Écriture reg. {a} = {v & 0x7} (étage)", src)
         elif a in (REG_SETPOINT, REG_EM_SETPOINT):
             self.cmd_setpoint = s16(v)
             self.last_cmd_write = time.monotonic()
-            self.event(f"Écriture reg. {a} = {s16(v)} W (consigne)", src)
+            ev(f"Écriture reg. {a} = {s16(v)} W (consigne)", src)
         elif a in FEEDIN_REGS:
             self.ha_feedin = s16(v)
             self.last_cmd_write = time.monotonic()
-            if self.compensate:
+            if self.compensate or src == EMS_SRC:
                 self.cmd_feedin = s16(v)
                 self.feedin_active = True
-                self.event(f"Écriture reg. {a} = {s16(v)} W (injection)", src)
+                ev(f"Écriture reg. {a} = {s16(v)} W (injection)", src)
             else:
-                note = "ignorée : mesure simulée"
+                note = "ignorée : mesure simulée (mode autonome)"
         elif a == REG_INPUT_SETTING:
             self.input_setting = v & 0xFFFF
             self.event(f"Écriture reg. 502 = {v:#011b} (entrées autorisées)", src)
@@ -726,12 +806,14 @@ class Simulator:
         self.feedin_active = False
         self.last_cmd_write = None
         self.ha_feedin = None
+        self.ems_last = None
+        self.ems_next = self.sim_time
         if on:
             self.event("Mode piloté : port Modbus ouvert, la mesure d'injection vient de HA", "web")
         else:
-            self.event("Mode autonome : port Modbus fermé, le simulateur calcule lui-même la mesure", "web")
+            self.event("Mode autonome : port Modbus fermé, le gestionnaire simulé écrit par Modbus", "web")
         self.trace({"client": "simulateur", "kind": "web", "fc": None, "addr": None, "req": "", "resp": "",
-                    "desc": "mode piloté : port Modbus ouvert" if on else "mode autonome : port Modbus fermé, connexions coupées",
+                    "desc": "mode piloté : port Modbus ouvert" if on else "mode autonome : port Modbus fermé, connexions coupées ; le gestionnaire simulé prend la main",
                     "note": ""})
         try:
             asyncio.get_running_loop().create_task(modbus_open() if on else modbus_close())
@@ -769,12 +851,24 @@ class Simulator:
             t = max(5.0, min(85.0, float(d["reset_temp"])))
             self.t_low = self.t_up = t
             self.event(f"Températures réinitialisées à {t:.0f} °C", "web")
+        if isinstance(d.get("meteo_place"), dict):
+            pl = d["meteo_place"]
+            lat, lon = float(pl["lat"]), float(pl["lon"])
+            if not (45.5 <= lat <= 48.0 and 5.5 <= lon <= 10.7):
+                raise ValueError("lieu hors de Suisse")
+            meteo_bg(meteo_select, str(pl.get("label", ""))[:80], lat, lon)
+            if self.house.p["weather"] != "réelle":
+                self.house.update({"weather": "réelle"})
         if "household" in d and isinstance(d["household"], dict):
             changed = self.house.update(d["household"])
             if changed:
                 self.event("Profil du ménage modifié : " + ", ".join(changed), "web")
         if d.get("factory_reset") is True:
             self.factory_reset("web")
+        if isinstance(d.get("ems"), dict):
+            self.set_ems(d["ems"])
+        if d.get("clear_frames") is True:
+            self.clear_frames()
         if "start" in d:
             self.house.set_start(str(d["start"]))
             self.sim_time = 0.0
@@ -826,12 +920,15 @@ class Simulator:
             "analog_v": self.analog_v, "analog_step": self.analog_step(),
             "persist": STATE_FILE is not None,
             "compensate": self.compensate, "run_mode": "pilote" if self.compensate else "autonome",
+            "ems": {"mode": self.ems_mode, "reserve": self.ems_reserve, "minimum": self.ems_minimum,
+                    "last": self.ems_last, "active": not self.compensate},
             "modbus_open": MODBUS_SERVER is not None,
             "clients": list(self.clients.values()),
             "sim_time_h": round(self.sim_time / 3600, 3),
             "sim_now": now.strftime("%Y-%m-%dT%H:%M"),
             "sim_start": self.house.start.strftime("%Y-%m-%dT%H:%M"),
             "household": self.house.state(),
+            "meteo": meteo_state(),
             "schedule": self.house.schedule(now),
             "today": None if today is None else {k: (round(v, 2) if isinstance(v, float) else v)
                                                  for k, v in today.items()},
@@ -844,6 +941,10 @@ class Simulator:
 
 
 SIM = Simulator()
+# Météo réelle (MeteoSuisse) : mesures en cache à côté de l'état persistant
+METEO = meteo.Meteo(os.path.join(os.path.dirname(STATE_FILE), "meteo") if STATE_FILE else None)
+SIM.house.meteo = METEO
+DEFAULT_PLACE = {"label": "1530 Payerne", "lat": 46.8203, "lon": 6.9383}   # station de référence du Plateau
 
 
 def save_state(why: str = ""):
@@ -872,6 +973,95 @@ def load_state():
 
 
 load_state()
+
+
+# ======================================================================== Météo
+METEO_PENDING = False
+PLACES_CACHE: dict[str, list] = {}
+
+
+def meteo_bg(fn, *args):
+    """Exécute un téléchargement météo dans un thread (jamais dans la boucle asyncio)."""
+    global METEO_PENDING
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:                # hors boucle (tests)
+        return
+    METEO_PENDING = True
+
+    def done(_):
+        global METEO_PENDING
+        METEO_PENDING = False
+    loop.create_task(asyncio.to_thread(fn, *args)).add_done_callback(done)
+
+
+def meteo_load(abbr: str):
+    if not METEO.stations:
+        try:
+            METEO.load_stations()
+        except Exception as e:
+            log.warning("Météo : liste des stations indisponible : %s", e)
+    METEO.load_station(abbr)
+
+
+def meteo_select(label: str, lat: float, lon: float):
+    """Lieu choisi : station la plus proche qui mesure le rayonnement, puis ses mesures."""
+    try:
+        st, km = METEO.nearest(lat, lon)
+    except Exception as e:
+        METEO.status, METEO.error = "erreur", f"liste des stations : {e}"[:200]
+        SIM.event("Météo réelle : liste des stations MeteoSuisse indisponible", "web")
+        return
+    SIM.house.set_place(label, lat, lon, st["abbr"])
+    SIM.event(f"Météo réelle : {label or 'lieu choisi'} → station {st['name']} ({st['abbr']}, {km:.0f} km)", "web")
+    if METEO.abbr != st["abbr"] or METEO.status != "ok":
+        METEO.load_station(st["abbr"])
+    if METEO.status == "ok":
+        SIM.event(f"Météo réelle : mesures de {st['name']} chargées", "sim")
+    else:
+        SIM.event(f"Météo réelle : mesures indisponibles ({METEO.error}), modèle synthétique en attendant", "sim")
+
+
+def meteo_sync():
+    """Appelé régulièrement : charge la station du profil, rafraîchit les mesures récentes."""
+    if METEO_PENDING or SIM.house.p["weather"] != "réelle":
+        return
+    p = SIM.house.p
+    if not p["meteo_station"]:
+        meteo_bg(meteo_select, DEFAULT_PLACE["label"], DEFAULT_PLACE["lat"], DEFAULT_PLACE["lon"])
+    elif METEO.abbr != p["meteo_station"]:
+        METEO.abbr, METEO.status = p["meteo_station"], "chargement"
+        meteo_bg(meteo_load, p["meteo_station"])
+    elif METEO.due():
+        meteo_bg(METEO.refresh)
+
+
+def meteo_state() -> dict:
+    p = SIM.house.p
+    st = METEO.station(p["meteo_station"])
+    info = SIM.house.meteo_info
+    out = {"enabled": p["weather"] == "réelle", "place": p["meteo_place"], "status": METEO.status,
+           "error": METEO.error, "station": None, "source": None, "replay": None, "ghi": None, "temp": None,
+           "last": None}
+    if st:
+        out["station"] = dict(st, km=round(meteo.distance_km(p["meteo_lat"], p["meteo_lon"], st["lat"], st["lon"]), 1))
+    if METEO.last_index >= 0 and METEO.status == "ok":
+        out["last"] = METEO.index_time(METEO.last_index).astimezone(TZ).strftime("%Y-%m-%dT%H:%M")
+    if info:
+        out.update(source=info["source"].astimezone(TZ).strftime("%Y-%m-%dT%H:%M"), replay=info["replay"],
+                   ghi=round(info["ghi"]), temp=None if info["temp"] is None else round(info["temp"], 1))
+    return out
+
+
+async def places(q: str) -> list:
+    q = q.strip()[:60]
+    if len(q) < 2:
+        return []
+    if q not in PLACES_CACHE:
+        if len(PLACES_CACHE) > 300:
+            PLACES_CACHE.clear()
+        PLACES_CACHE[q] = await asyncio.to_thread(meteo.search_places, q)
+    return PLACES_CACHE[q]
 
 
 # ======================================================================= Modbus
@@ -1031,7 +1221,8 @@ STATIC = {
 def frames_after(seq: int) -> dict:
     if seq > SIM.frame_seq:          # le simulateur a redémarré
         seq = 0
-    return {"last": SIM.frame_seq, "frames": [f for f in SIM.frames if f["seq"] > seq]}
+    return {"last": SIM.frame_seq, "cleared": SIM.frames_cleared,
+            "frames": [f for f in SIM.frames if f["seq"] > seq]}
 
 
 async def http_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -1069,6 +1260,11 @@ async def http_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             except ValueError:
                 seq = 0
             out = json.dumps(frames_after(seq)).encode()
+        elif method == "GET" and path == "/api/places":
+            try:
+                out = json.dumps(await places(urllib.parse.unquote_plus(params.get("q", "")))).encode()
+            except Exception as e:      # geo.admin.ch injoignable
+                status, out = "502 Bad Gateway", json.dumps({"error": str(e)[:200]}).encode()
         elif method == "GET" and path == "/api/grid":
             out = json.dumps({"grid_w": round(SIM.grid_w), "pv_w": round(SIM.pv_w),
                               "house_w": round(SIM.house_w), "heater_w": SIM.load_w,
@@ -1077,7 +1273,7 @@ async def http_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
             try:
                 SIM.control(json.loads(body or b"{}"))
                 out = json.dumps(SIM.state()).encode()
-            except (ValueError, TypeError) as e:
+            except (ValueError, TypeError, KeyError) as e:
                 status, out = "400 Bad Request", json.dumps({"error": str(e)}).encode()
         elif path == "/healthz":
             ctype, out = "text/plain", b"ok"
@@ -1105,6 +1301,7 @@ async def sim_loop():
         n += 1
         if n % 20 == 0:                      # sauvegarde toutes les 10 s
             save_state()
+            meteo_sync()
         if n % 2 == 0:                       # un point d'historique par seconde
             SIM.history.append({"t": round(SIM.sim_time / 3600, 4),
                                 "up": round(SIM.t_up, 2), "low": round(SIM.t_low, 2),
@@ -1116,6 +1313,7 @@ async def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     if SIM.compensate:
         await modbus_open()
+    meteo_sync()
     web = await asyncio.start_server(http_conn, "0.0.0.0", HTTP_PORT)
     log.info("Mode %s, Modbus TCP sur le port %d (%s), interface web sur http://0.0.0.0:%d/",
              "piloté" if SIM.compensate else "autonome", MODBUS_PORT,
