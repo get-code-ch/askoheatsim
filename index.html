@@ -308,7 +308,7 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
       <button class="primary" id="b-drawer" aria-controls="drawer" aria-expanded="false">⚙ Réglages</button>
     </div>
   </section>
-  <div class="kpi-notes"><span id="g-note"></span> <span id="speed-note" class="warn"></span></div>
+  <div class="kpi-notes"><span id="meteo-note"></span> <span id="g-note"></span> <span id="speed-note" class="warn"></span></div>
 
   <div class="dash">
     <section class="card tankcard">
@@ -433,6 +433,33 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
       </div>
       </div>
     </details>
+    <details class="dsec" data-dsec="meteo" open>
+      <summary>Météo et photovoltaïque</summary>
+      <div class="dbody">
+      <div id="meteo-box">
+        <label for="i-place">Lieu de l'installation (localité ou NPA)</label>
+        <div class="place-wrap">
+          <input type="search" id="i-place" placeholder="p. ex. 1700 ou Sion" autocomplete="off" spellcheck="false">
+          <div class="place-list" id="place-list" hidden></div>
+        </div>
+        <div class="note" id="meteo-info"></div>
+        <div class="note" id="meteo-off"></div>
+        <div class="note">Rayonnement et température mesurés toutes les 10 min par la station SwissMetNet la plus proche.
+          Sans mesure pour l'instant simulé (futur, temps accéléré), le même jour d'une année précédente est rejoué ;
+          avant 2020, retour au modèle synthétique. Données : <a href="https://www.meteosuisse.admin.ch" target="_blank" rel="noopener">MeteoSuisse</a> (données ouvertes).</div>
+      </div>
+      <div class="grid2">
+        <div><label>Puissance PV (kWc)</label><input type="number" data-h="pv_kwp" min="0" max="30" step="0.5"></div>
+        <div><label>Orientation</label><select data-h="pv_orientation">
+          <option value="sud">sud</option><option value="est-ouest">est-ouest</option></select></div>
+        <div><label>Météo</label><select data-h="weather">
+          <option value="soleil">ensoleillé</option><option value="variable">variable</option>
+          <option value="couvert">couvert</option><option value="réelle">réelle (MeteoSuisse)</option></select></div>
+        <div><label>Consommation de base (W)</label><input type="number" data-h="base_w" min="0" max="3000" step="50"></div>
+      </div>
+      <div class="note">Utilisés pour la mesure simulée (mode autonome) ; affichés pour information en mode piloté.</div>
+      </div>
+    </details>
     <details class="dsec" data-dsec="sim">
       <summary>Simulation</summary>
       <div class="dbody">
@@ -482,28 +509,6 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
       <label class="check"><input type="checkbox" data-h="dishwasher_hot"> Lave-vaisselle raccordé à l'eau chaude</label>
       <label class="check"><input type="checkbox" data-h="washer_hot"> Lave-linge raccordé à l'eau chaude</label>
       <label class="check"><input type="checkbox" data-h="away"> Absents (vacances)</label>
-      <h3>Maison et photovoltaïque</h3>
-      <div class="grid2">
-        <div><label>Puissance PV (kWc)</label><input type="number" data-h="pv_kwp" min="0" max="30" step="0.5"></div>
-        <div><label>Orientation</label><select data-h="pv_orientation">
-          <option value="sud">sud</option><option value="est-ouest">est-ouest</option></select></div>
-        <div><label>Météo</label><select data-h="weather">
-          <option value="soleil">ensoleillé</option><option value="variable">variable</option>
-          <option value="couvert">couvert</option><option value="réelle">réelle (MeteoSuisse)</option></select></div>
-        <div><label>Consommation de base (W)</label><input type="number" data-h="base_w" min="0" max="3000" step="50"></div>
-      </div>
-      <div id="meteo-box" hidden>
-        <label for="i-place">Lieu (localité ou NPA)</label>
-        <div class="place-wrap">
-          <input type="search" id="i-place" placeholder="p. ex. 1700 ou Sion" autocomplete="off" spellcheck="false">
-          <div class="place-list" id="place-list" hidden></div>
-        </div>
-        <div class="note" id="meteo-info"></div>
-        <div class="note">Rayonnement et température mesurés toutes les 10 min par la station SwissMetNet la plus proche.
-          Sans mesure pour l'instant simulé (futur, temps accéléré), le même jour d'une année précédente est rejoué ;
-          avant 2020, retour au modèle synthétique. Données : <a href="https://www.meteosuisse.admin.ch" target="_blank" rel="noopener">MeteoSuisse</a> (données ouvertes).</div>
-      </div>
-      <div class="note">Utilisés pour la mesure simulée (mode autonome) ; affichés pour information en mode piloté.</div>
       </div>
     </details>
     <details class="dsec" data-dsec="entrees">

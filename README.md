@@ -143,6 +143,8 @@ au compteur :
   toutes les 10 s simulées, il écrit par Modbus (trame FC6 complète, traitée comme celle d'un client TCP et visible
   dans la trace sous « gestionnaire simulé ») soit la **consigne 319** calculée comme dans le package HA (charge
   actuelle − mesure − réserve, plafonnée à 3500 W, 250 W sous le minimum), soit la **mesure 320** du compteur simulé.
+  Il fait aussi les mêmes lectures que les capteurs Modbus du package, en temps réel (316/317 toutes les 5 s ;
+  sondes 325/327, 319 ou 320 et 626 toutes les 10 s ; 502/595 toutes les 5 min).
   Voie, réserve et minimum se règlent dans le tiroir et sont conservés. Fonctionne à toutes les vitesses (×1 à ×1440) ;
   en accéléré, la trace n'affiche qu'une écriture par seconde réelle (les autres sont comptées en remarque).
 

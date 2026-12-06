@@ -65,6 +65,7 @@ function render() {
   $('k-l40').innerHTML = S.litres_40 + '<small> L</small>';
   $('k-load').innerHTML = fmtW(S.load_w) + ` <small>ét. ${S.step}</small>`;
   $('k-pv').innerHTML = fmtKW(S.pv_w) + meteoTag();
+  $('meteo-note').innerHTML = meteoNote();
   $('kpi-pv').title = meteoText() || 'Production du ménage simulé (Réglages → Ménage), pas celle d\'une installation réelle';
   $('k-house').textContent = fmtKW(S.house_w);
   $('k-grid').innerHTML = `<span class="${S.grid_w < 0 ? 'ok' : S.grid_w > 0 ? 'warn' : ''}">${S.grid_w > 0 ? '+' : ''}${fmtKW(S.grid_w)}</span>` +
@@ -179,7 +180,9 @@ function renderSettings() {
     : `<b>Autonome.</b> Le port Modbus est fermé : aucune donnée n'est échangée avec Home Assistant, dont les entités Askoheat passent
        « indisponible ». Le simulateur calcule la mesure au compteur (maison + corps de chauffe − production PV) à partir du profil du ménage,
        et un gestionnaire d'énergie simulé la transmet à l'appareil <b>par Modbus</b>, comme le ferait le package HA : mêmes trames,
-       même logique, visibles dans l'onglet Échanges Modbus (client « gestionnaire simulé »).
+       même logique, visibles dans l'onglet Échanges Modbus (client « gestionnaire simulé ») : lectures de l'état en temps réel
+       (316/317 toutes les 5 s, sondes, consigne ou injection et 626 toutes les 10 s, 502/595 toutes les 5 min) et une écriture
+       toutes les 10 s simulées.
        <div class="note">Fonctionne à toutes les vitesses (×1 à ×1440) ; en accéléré, la trace n'affiche qu'une écriture par seconde.
        Les commandes reçues de HA sont effacées au changement de mode.</div>`;
   $('ems-box').hidden = S.compensate;
@@ -211,7 +214,8 @@ function renderSettings() {
   });
   document.querySelectorAll('[data-preset]').forEach(b => b.classList.toggle('sel', b.dataset.preset === H.preset));
   // Météo réelle
-  $('meteo-box').hidden = H.weather !== 'réelle';
+  $('meteo-off').textContent = H.weather === 'réelle' ? ''
+    : `Météo actuelle : modèle synthétique « ${H.weather} ». Choisissez un lieu (ou « réelle » dans Météo) pour utiliser les mesures MeteoSuisse.`;
   if (document.activeElement !== $('i-place') && $('place-list').hidden) $('i-place').value = H.meteo_place || '';
   $('meteo-info').innerHTML = meteoInfoHtml();
 
@@ -402,6 +406,15 @@ function meteoText() {
   const st = M.station ? `${M.station.name} (${M.station.abbr})` : '';
   return `Météo réelle, station ${st} : ` + (M.replay ? `rejeu des mesures du ${dmy(M.source)}` : `mesures du ${dmy(M.source)}`) +
     ` · ${M.ghi} W/m²` + (M.temp !== null ? ` · ${fmt(M.temp)} °C` : '');
+}
+function meteoNote() {
+  const M = S.meteo, H = S.household;
+  if (!M.enabled) return `<b>Météo :</b> modèle synthétique (${esc(H.weather)}) ·`;
+  const where = esc(M.place || (M.station ? M.station.name : '')) + (M.station ? `, station ${esc(M.station.abbr)}` : '');
+  if (M.status === 'chargement') return `<b>Météo :</b> ${where}, chargement des mesures… ·`;
+  if (M.status !== 'ok' || !M.source) return `<b>Météo :</b> ${where}, modèle synthétique faute de mesure ·`;
+  return `<b>Météo :</b> ${where}, ${M.replay ? 'rejeu du ' + dmy(M.source).slice(0, 10) : 'mesures'} · ${M.ghi} W/m²` +
+    (M.temp !== null ? `, ${fmt(M.temp)} °C` : '') + ' ·';
 }
 function meteoTag() {
   const M = S.meteo;

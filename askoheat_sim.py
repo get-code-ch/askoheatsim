@@ -83,6 +83,11 @@ SUBSTEP_S = 10.0                # pas de calcul maximal en temps simulé
 EMS_SRC = "gestionnaire simulé"  # client Modbus interne du mode autonome
 EMS_INTERVAL_S = 10.0           # cadence d'écriture du gestionnaire simulé (temps simulé, comme le package HA)
 EMS_MODES = ("setpoint", "feedin")
+# Lectures du gestionnaire simulé : celles du package HA en Modbus YAML (terraform/packages/askoheat.yaml.tftpl),
+# en temps réel comme HA : (fonction, adresse, nombre de registres, période en s, voie concernée ou None)
+EMS_POLLS = ((4, 325, 2, 10, None), (4, 327, 2, 10, None), (4, 317, 1, 5, None), (4, 316, 1, 5, None),
+             (4, 319, 1, 10, "setpoint"), (4, 320, 1, 10, "feedin"), (4, 626, 1, 10, None),
+             (3, 502, 1, 300, None), (3, 595, 1, 300, None))
 HIST_BUCKET_S = 900             # historique multi-jours : un point par quart d'heure simulé
 HIST_DAYS = 14                  # jours conservés (historique et bilans journaliers)
 HIST_KEYS = ("up", "low", "heater", "pv", "house", "imp", "exp", "tap")
@@ -209,6 +214,7 @@ class Simulator:
         self.ems_hidden = 0              # écritures non affichées depuis (vitesse accélérée)
         self.ems_last = None             # dernière écriture {"addr", "value"}
         self.ems_tid = 0
+        self.ems_poll_next: dict[int, float] = {}   # adresse -> prochaine lecture (temps réel, monotonic)
         self.started = time.time()
         self.event("Simulateur démarré")
 
@@ -295,18 +301,34 @@ class Simulator:
     def ems_tick(self):
         """Une écriture FC6 du gestionnaire simulé, par le même chemin qu'un client Modbus TCP."""
         addr, value = self.ems_value()
-        pdu = struct.pack(">BHH", 6, addr, u16(value))
-        resp, note = handle_pdu(pdu, EMS_SRC)
         self.ems_last = {"addr": addr, "value": value}
         now = time.monotonic()
-        if now - self.ems_trace_t < 1.0:     # vitesse accélérée : une trame affichée par seconde réelle
+        if now - self.ems_trace_t < 1.0:     # vitesse accélérée : une écriture affichée par seconde réelle
+            handle_pdu(struct.pack(">BHH", 6, addr, u16(value)), EMS_SRC)
             self.ems_hidden += 1
             return
+        extra = ""
         if self.ems_hidden:
             extra = f"+{self.ems_hidden} écriture{'s' if self.ems_hidden > 1 else ''} non affichée" \
                     f"{'s' if self.ems_hidden > 1 else ''} (vitesse ×{self.speed:g})"
-            note = f"{note}; {extra}" if note else extra
         self.ems_trace_t, self.ems_hidden = now, 0
+        self.ems_frame(struct.pack(">BHH", 6, addr, u16(value)), extra)
+
+    def ems_poll(self):
+        """Lectures périodiques (temps réel), comme les capteurs Modbus du package HA."""
+        now = time.monotonic()
+        for fc, addr, count, period, mode in EMS_POLLS:
+            if mode is not None and mode != self.ems_mode:
+                continue
+            if now >= self.ems_poll_next.get(addr, 0.0):
+                self.ems_poll_next[addr] = now + period
+                self.ems_frame(struct.pack(">BHH", fc, addr, count))
+
+    def ems_frame(self, pdu: bytes, extra: str = ""):
+        """Une transaction du gestionnaire simulé, par le même chemin qu'un client Modbus TCP, tracée."""
+        resp, note = handle_pdu(pdu, EMS_SRC)
+        if extra:
+            note = f"{note}; {extra}" if note else extra
         # Trame complète (en-tête MBAP compris), comme si le gestionnaire passait par le port TCP
         self.ems_tid = (self.ems_tid + 1) & 0xFFFF
         req = struct.pack(">HHHB", self.ems_tid, 0, len(pdu) + 1, 1) + pdu
@@ -808,6 +830,7 @@ class Simulator:
         self.ha_feedin = None
         self.ems_last = None
         self.ems_next = self.sim_time
+        self.ems_poll_next.clear()
         if on:
             self.event("Mode piloté : port Modbus ouvert, la mesure d'injection vient de HA", "web")
         else:
@@ -1298,6 +1321,8 @@ async def sim_loop():
         now = time.monotonic()
         SIM.tick(now - last)
         last = now
+        if not SIM.compensate:
+            SIM.ems_poll()
         n += 1
         if n % 20 == 0:                      # sauvegarde toutes les 10 s
             save_state()
