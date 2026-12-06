@@ -32,7 +32,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     STATE_FILE=/data/state.json
 
 WORKDIR /app
-COPY askoheat_sim.py household.py meteo.py registers.py index.html app.js trace.js config.js history.js ./
+COPY askoheat_sim.py household.py meteo.py registers.py index.html favicon.svg app.js trace.js config.js history.js ./
 COPY terraform/ ./terraform/
 
 # Répertoire d'état : un volume nommé hérite de ce propriétaire (utilisateur nobody, comme sur le cluster)

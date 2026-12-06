@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Simulateur ASKOHEAT+ 2.0</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <style>
 :root {
   color-scheme: light;
@@ -455,7 +455,7 @@ pre.yaml { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; background: 
         <div><label>Météo</label><select data-h="weather">
           <option value="soleil">ensoleillé</option><option value="variable">variable</option>
           <option value="couvert">couvert</option><option value="réelle">réelle (MeteoSuisse)</option></select></div>
-        <div><label>Consommation de base (W)</label><input type="number" data-h="base_w" min="0" max="3000" step="50"></div>
+        <div><label title="Moyenne sur 24 h, modulée par l'heure : creux la nuit, pics au lever et le soir, plus basse en journée si personne n'est à la maison">Consommation de base moyenne (W)</label><input type="number" data-h="base_w" min="0" max="3000" step="50"></div>
       </div>
       <div class="note">Utilisés pour la mesure simulée (mode autonome) ; affichés pour information en mode piloté.</div>
       </div>

@@ -1230,6 +1230,8 @@ HERE = Path(__file__).parent
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/favicon.ico": ("favicon.svg", "image/svg+xml"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/trace.js": ("trace.js", "text/javascript; charset=utf-8"),
     "/config.js": ("config.js", "text/javascript; charset=utf-8"),

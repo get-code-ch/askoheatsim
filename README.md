@@ -156,7 +156,9 @@ Les commandes reçues de HA (318-320 / 200-202) sont effacées à chaque changem
 
 Préréglages (couple, famille de 3, famille de 5, retraités) et réglages fins : adultes, enfants, type et durée de douche,
 bains par semaine, douches le soir, mode de vie (heure du lever, week-end), télétravail, lave-vaisselle / lave-linge
-raccordés à l'eau chaude, vacances, PV (kWc, orientation, météo) et consommation de base.
+raccordés à l'eau chaude, vacances, PV (kWc, orientation, météo) et consommation de base. Celle-ci est une moyenne
+sur 24 h, modulée par l'heure : creux la nuit, pic au lever, journée plus basse sans télétravail (ou en semaine),
+pic du soir ; s'y ajoutent le cycle du frigo (90 W un tiers du temps) et les appareils du programme du jour.
 
 ### Météo réelle (MeteoSuisse)
 

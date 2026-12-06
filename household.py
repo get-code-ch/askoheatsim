@@ -54,7 +54,7 @@ DEFAULT_PROFILE = {
     "meteo_lat": 46.8,
     "meteo_lon": 7.0,
     "meteo_station": "",
-    "base_w": 250,            # veille, frigo, réseau…
+    "base_w": 250,            # consommation de base moyenne sur 24 h (veille, frigo, réseau…), modulée par l'heure
     "seed": 42,
 }
 
@@ -200,7 +200,8 @@ class Household:
                 add_load(8.5, 540, 150, "présence en journée")
         # Nuages : un facteur toutes les 10 min, interpolé
         clouds = [rnd.random() for _ in range(24 * 6 + 1)]
-        day = {"draws": sorted(draws), "loads": loads, "clouds": clouds}
+        day = {"draws": sorted(draws), "loads": loads, "clouds": clouds,
+               "base": base_profile(wake, home_day, p["away"]), "fridge": rnd.uniform(0, FRIDGE_PERIOD_S)}
         self._days[idx] = day
         return day
 
@@ -219,9 +220,16 @@ class Household:
 
     def house_w(self, dt: datetime) -> tuple[float, list[str]]:
         s = dt.hour * 3600 + dt.minute * 60 + dt.second
-        w = self.p["base_w"] * (0.6 if self.p["away"] else 1.0)
+        day = self._day(dt)
+        w = base_w(self.p["base_w"], day["base"], s / 3600)
+        # Frigo / congélateur : le compresseur tourne environ un tiers du temps (inclus dans la moyenne)
+        if (s + day["fridge"]) % FRIDGE_PERIOD_S < FRIDGE_PERIOD_S / 3:
+            w += FRIDGE_W * 2 / 3
+        else:
+            w -= FRIDGE_W / 3
+        w = max(w, 0.0)
         labels = []
-        for start, dur, pw, label in self._day(dt)["loads"]:
+        for start, dur, pw, label in day["loads"]:
             if start <= s < start + dur:
                 w += pw
                 labels.append(label)
@@ -316,6 +324,31 @@ class Household:
 
 
 ALBEDO = 0.2
+FRIDGE_W = 90                 # compresseur du frigo / congélateur
+FRIDGE_PERIOD_S = 45 * 60
+
+
+def base_profile(wake: float, home_day: bool, away: bool) -> list[tuple[float, float]]:
+    """Points (heure, facteur) de la consommation de base au fil de la journée, de moyenne 1 sur 24 h :
+    creux la nuit, pic au lever, journée plus basse si personne n'est là, pic du soir (éclairage, TV, box…)."""
+    if away:   # vacances : veille seulement, un peu d'éclairage programmé le soir
+        pts = [(0, 0.55), (19, 0.55), (20, 0.75), (22.5, 0.75), (23, 0.55), (24, 0.55)]
+    else:
+        day = 1.0 if home_day else 0.75
+        pts = [(0, 0.8), (2, 0.65), (wake - 0.5, 0.65), (wake + 0.3, 1.3), (wake + 1.5, 1.05),
+               (wake + 2.5, day), (12.5, day * 1.15), (14, day), (17, 1.0), (19, 1.45), (21.5, 1.4),
+               (23, 0.95), (24, 0.8)]
+    pts = sorted(pts)
+    mean = sum((b[0] - a[0]) * (a[1] + b[1]) / 2 for a, b in zip(pts, pts[1:])) / 24
+    target = 0.6 if away else 1.0
+    return [(h, f * target / mean) for h, f in pts]
+
+
+def base_w(avg_w: float, profile: list[tuple[float, float]], h: float) -> float:
+    for (h0, f0), (h1, f1) in zip(profile, profile[1:]):
+        if h0 <= h <= h1:
+            return avg_w * (f0 + (f1 - f0) * (h - h0) / (h1 - h0) if h1 > h0 else f0)
+    return avg_w * profile[-1][1]
 
 
 def sun_vector(dt: datetime, lat: float, lon: float) -> tuple[float, float, float, int]:
